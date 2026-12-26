@@ -5,6 +5,7 @@ import {
   IconFileText,
   IconInfoCircle,
   IconNotes,
+  IconSchool,
   IconTargetArrow,
   IconZoomCheck,
 } from "@tabler/icons-react";
@@ -38,6 +39,7 @@ import {
   startAutoSave,
   type Tab,
 } from "@/utils/tabs";
+import CoachBoardPanel from "../coach/CoachBoardPanel";
 import DetachedEval from "../common/DetachedEval";
 import GameNotation from "../common/GameNotation";
 import MoveControls from "../common/MoveControls";
@@ -159,7 +161,9 @@ function BoardAnalysis() {
     [
       keyMap.PRACTICE_TAB.keys,
       () => {
-        isRepertoire && setCurrentTabSelected("practice");
+        if (isRepertoire) {
+          setCurrentTabSelected("practice");
+        }
       },
     ],
     [keyMap.ANALYSIS_TAB.keys, () => setCurrentTabSelected("analysis")],
@@ -276,6 +280,9 @@ function BoardAnalysis() {
               <Tabs.Tab value="info" leftSection={<IconInfoCircle size="1rem" />}>
                 {t("Board.Tabs.Info")}
               </Tabs.Tab>
+              <Tabs.Tab value="coach" leftSection={<IconSchool size="1rem" />}>
+                {t("Board.Tabs.Coach", { defaultValue: "Coach" })}
+              </Tabs.Tab>
             </Tabs.List>
             {isCompact && (
               <Tabs.Panel value="moves" flex={1} style={{ overflowY: "hidden" }}>
@@ -298,6 +305,9 @@ function BoardAnalysis() {
             </Tabs.Panel>
             <Tabs.Panel value="analysis" flex={1} style={{ overflowY: "hidden" }}>
               <AnalysisPanel />
+            </Tabs.Panel>
+            <Tabs.Panel value="coach" flex={1} style={{ overflowY: "hidden" }}>
+              <CoachBoardPanel />
             </Tabs.Panel>
           </Tabs>
         </Paper>

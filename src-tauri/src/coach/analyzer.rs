@@ -25,6 +25,7 @@ use crate::{
 };
 
 use super::{
+    classifier::{classify_moment, MomentClassificationInput},
     metrics::{
         classify_severity, classify_time_control, compute_game_phases, compute_move_times,
         game_accuracy, game_acpl, move_accuracy, move_cpl, record_severity_counters,
@@ -336,6 +337,7 @@ where
 
     let phases = compute_game_phases(&positions);
     let move_times = compute_move_times(&game.moves, game.time_control.as_deref());
+    let time_class = classify_time_control(game.time_control.as_deref());
     let (opening_eco, opening_name) = match get_opening_info_from_fens(&fens) {
         Some((eco, name)) => (eco, Some(name)),
         None => (None, None),
@@ -429,6 +431,23 @@ where
                 .collect::<Vec<_>>()
                 .join(" ");
 
+            let tags = classify_moment(&MomentClassificationInput {
+                fen_before: mv.fen_before.clone(),
+                played_uci: mv.uci.clone(),
+                best_uci: best_uci.clone(),
+                best_pv_uci: best_pv_uci.clone(),
+                eval_before_cp,
+                eval_after_cp,
+                win_chance_loss,
+                severity: severity.to_string(),
+                phase: phases[move_idx].to_string(),
+                time_class: time_class.to_string(),
+                clock_remaining_sec: mv.clock_sec,
+                move_time_sec: move_times[move_idx],
+                is_sacrifice: sacrifices[move_idx],
+            });
+            let tactical_tags = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
+
             moments.push(CriticalMomentRecord {
                 id: format!("{}:{}:{}", source_db_key, game.id, mv.ply),
                 source_db: source_db_key.to_string(),
@@ -449,7 +468,7 @@ where
                 clock_remaining_sec: mv.clock_sec,
                 move_time_sec: move_times[move_idx],
                 is_sacrifice: sacrifices[move_idx],
-                tactical_tags: "[]".to_string(),
+                tactical_tags,
                 concepts_json: None,
                 explanation_md: None,
             });
@@ -471,7 +490,7 @@ where
         opponent_elo,
         result: player_result(&game.result, player_color).to_string(),
         time_control: game.time_control.clone(),
-        time_class: classify_time_control(game.time_control.as_deref()).to_string(),
+        time_class: time_class.to_string(),
         played_at,
         ply_count: game.ply_count.or(Some(game.moves.len() as i32)),
         opening_eco,

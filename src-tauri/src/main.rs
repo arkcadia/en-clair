@@ -192,7 +192,26 @@ fn main() {
             coach::coach_get_status,
             coach::coach_preview_source_games,
             coach::coach_run_batch_analysis,
-            coach::coach_cancel_batch_analysis
+            coach::coach_cancel_batch_analysis,
+            coach::coach_get_diagnostic_report,
+            coach::coach_list_critical_moments,
+            coach::coach_reclassify_moments,
+            coach::coach_get_moment_concepts,
+            coach::coach_extract_position_concepts,
+            coach::coach_get_llm_config,
+            coach::coach_save_llm_config,
+            coach::coach_test_llm_connection,
+            coach::coach_explain_moment,
+            coach::coach_explain_position,
+            coach::coach_sync_srs_deck,
+            coach::coach_get_srs_queue,
+            coach::coach_check_srs_move,
+            coach::coach_submit_srs_review,
+            coach::coach_manage_srs_card,
+            coach::coach_find_similar_puzzles,
+            coach::coach_list_repertoire_files,
+            coach::coach_audit_repertoire,
+            coach::coach_generate_repertoire_sheet
         ))
         .events(tauri_specta::collect_events!(
             BestMovesPayload,

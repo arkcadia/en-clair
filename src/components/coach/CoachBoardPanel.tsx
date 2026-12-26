@@ -1,0 +1,1188 @@
+import type { DrawShape } from "@lichess-org/chessground/draw";
+import {
+  ActionIcon,
+  Alert,
+  Badge,
+  Button,
+  Collapse,
+  Divider,
+  Group,
+  Loader,
+  Paper,
+  ScrollArea,
+  SegmentedControl,
+  Stack,
+  Text,
+  Tooltip,
+  UnstyledButton,
+} from "@mantine/core";
+import {
+  IconAlertTriangle,
+  IconArrowRight,
+  IconArrowsDiff,
+  IconBulb,
+  IconCheck,
+  IconChevronDown,
+  IconChevronRight,
+  IconCircleDot,
+  IconCpu,
+  IconEraser,
+  IconEye,
+  IconInfoCircle,
+  IconLock,
+  IconMessagePlus,
+  IconRefresh,
+  IconSparkles,
+  IconTargetArrow,
+} from "@tabler/icons-react";
+import { type Atom, atom, useAtomValue } from "jotai";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useStore } from "zustand";
+import {
+  type BestMoves,
+  type CoachExplanationResult,
+  type ConceptArrow,
+  type CriticalMomentItem,
+  commands,
+  type MoveComparisonConcepts,
+  type PieceVulnerability,
+  type TacticalMotif,
+} from "@/bindings";
+import { TreeStateContext } from "@/components/common/TreeStateContext";
+import { activeTabAtom, engineMovesFamily, enginesAtom } from "@/state/atoms";
+import { getVariationLine } from "@/utils/chess";
+import type { Engine } from "@/utils/engines";
+import { getNodeAtPath } from "@/utils/treeReducer";
+import { unwrap } from "@/utils/unwrap";
+import {
+  buildExplanationShapes,
+  coachTabMomentsAtom,
+  resolveBoardCoachContext,
+} from "./coachBoardContext";
+import { CoachMarkdown } from "./CoachMarkdown";
+import {
+  formatCoachScoreCp,
+  formatMoveNumber,
+  getPhaseMeta,
+  getSeverityMeta,
+  getTagMeta,
+  parseUciSquares,
+} from "./coachUtils";
+
+type CoachExplainMode = "explain" | "socratic_hint" | "compare_plans";
+type SocraticLevel = 1 | 2 | 3;
+
+const DELTA_CATEGORY_META: Record<string, { label: string; color: string }> = {
+  tactics: { label: "Tactique", color: "red" },
+  material: { label: "Matériel", color: "orange" },
+  king_safety: { label: "Sécurité du roi", color: "grape" },
+  pawn_structure: { label: "Structure de pions", color: "teal" },
+  activity: { label: "Activité", color: "blue" },
+  defense: { label: "Défense", color: "yellow" },
+  checkmate: { label: "Mat", color: "red" },
+};
+
+const PIECE_LABELS: Record<string, string> = {
+  pawn: "Pion",
+  knight: "Cavalier",
+  bishop: "Fou",
+  rook: "Tour",
+  queen: "Dame",
+  king: "Roi",
+};
+
+const VULNERABILITY_STATUS_META: Record<string, { label: string; color: string }> = {
+  hanging: { label: "En prise", color: "red" },
+  undefended: { label: "Sans défense", color: "orange" },
+  under_defended: { label: "Sous-défendu", color: "yellow" },
+};
+
+function formatPieceName(piece: string): string {
+  return PIECE_LABELS[piece.trim().toLowerCase()] ?? piece;
+}
+
+function formatColorName(color: string): string {
+  const c = color.trim().toLowerCase();
+  if (c === "white") return "Blancs";
+  if (c === "black") return "Noirs";
+  return color;
+}
+
+function getDeltaCategoryMeta(category: string): { label: string; color: string } {
+  const key = category.trim().toLowerCase();
+  const known = DELTA_CATEGORY_META[key];
+  if (known) return known;
+  const fallback = key
+    .split("_")
+    .filter(Boolean)
+    .map((p) => p[0].toUpperCase() + p.slice(1))
+    .join(" ");
+  return { label: fallback || category, color: "gray" };
+}
+
+function getDeltaPolarityMeta(polarity: string): { label: string; color: string } {
+  const key = polarity.trim().toLowerCase();
+  if (key === "negative" || key === "loss" || key === "worse" || key === "risk") {
+    return { label: "Négatif", color: "red" };
+  }
+  if (key === "positive" || key === "gain" || key === "better" || key === "advantage") {
+    return { label: "Positif", color: "teal" };
+  }
+  return { label: "Neutre", color: "gray" };
+}
+
+function getVulnerabilityStatusMeta(status: string): { label: string; color: string } {
+  const key = status.trim().toLowerCase();
+  return VULNERABILITY_STATUS_META[key] ?? { label: status, color: "gray" };
+}
+
+function formatTacticalMotif(motif: TacticalMotif): { badge: string; color: string; text: string } {
+  switch (motif.kind) {
+    case "absolute_pin":
+      return {
+        badge: "Clouage absolu",
+        color: "red",
+        text: `${formatPieceName(motif.pinner_piece)} (${motif.pinner_square}) cloue ${formatPieceName(motif.pinned_piece)} (${motif.pinned_square}) sur le roi (${motif.target_square})`,
+      };
+    case "relative_pin":
+      return {
+        badge: "Clouage relatif",
+        color: "orange",
+        text: `${formatPieceName(motif.pinner_piece)} (${motif.pinner_square}) cloue ${formatPieceName(motif.pinned_piece)} (${motif.pinned_square}) devant ${formatPieceName(motif.target_piece)} (${motif.target_square})`,
+      };
+    case "fork":
+      return {
+        badge: "Fourchette",
+        color: "grape",
+        text: `${formatPieceName(motif.attacker_piece)} (${motif.attacker_square}) menace ${motif.target_squares.join(", ")}`,
+      };
+    case "overloaded_defender":
+      return {
+        badge: "Défenseur surchargé",
+        color: "yellow",
+        text: `${formatPieceName(motif.defender_piece)} (${motif.defender_square}) doit défendre ${motif.defended_squares.join(", ")}`,
+      };
+  }
+}
+
+function pickDeepestEngineMoves(
+  get: <T>(target: Atom<T>) => T,
+  tab: string | null,
+  engines: Engine[] | undefined,
+  keys: string[],
+): BestMoves[] | null {
+  if (!tab || !engines || engines.length === 0 || keys.length === 0) {
+    return null;
+  }
+
+  let best: BestMoves[] | null = null;
+  let bestDepth = -1;
+
+  for (const engine of engines) {
+    if (!engine.loaded) continue;
+    const engineMap = get(engineMovesFamily({ tab, engine: engine.id }));
+    let candidate: BestMoves[] | undefined;
+    for (const key of keys) {
+      const found = engineMap.get(key);
+      if (found && found.length > 0 && found.some((line) => line.uciMoves.length > 0)) {
+        candidate = found;
+        break;
+      }
+    }
+    if (!candidate) continue;
+
+    const depth = candidate.reduce((max, line) => Math.max(max, line.depth), -1);
+    if (depth > bestDepth) {
+      bestDepth = depth;
+      best = candidate;
+    }
+  }
+
+  return best;
+}
+
+/**
+ * TreeStore's `setShapes` clears all shapes on `[]`, and toggles/adds only `shapes[0]`
+ * when given a non-empty array. Clearing first then applying each unique shape ensures
+ * every arrow and highlight circle renders cleanly on the board.
+ */
+function applyBoardShapes(setShapes: (shapes: DrawShape[]) => void, shapes: DrawShape[]): void {
+  setShapes([]);
+  const seen = new Set<string>();
+  for (const shape of shapes) {
+    const dedupeKey = `${shape.orig}:${shape.dest ?? ""}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    setShapes([shape]);
+  }
+}
+
+function buildCachedMomentExplanation(moment: CriticalMomentItem): CoachExplanationResult | null {
+  const cachedMd = moment.explanation_md?.trim();
+  if (!cachedMd) return null;
+
+  const arrows: ConceptArrow[] = [];
+  const best = parseUciSquares(moment.best_uci);
+  const played = parseUciSquares(moment.played_uci);
+
+  if (best) {
+    arrows.push({ from: best.orig, to: best.dest, color: "green" });
+  }
+  if (played && (!best || played.orig !== best.orig || played.dest !== best.dest)) {
+    arrows.push({ from: played.orig, to: played.dest, color: "red" });
+  }
+
+  return {
+    mode: "explain",
+    hint_level: null,
+    explanation_md: cachedMd,
+    provider_used: "cache",
+    model_used: "coach.duckdb",
+    from_cache: true,
+    used_fallback: false,
+    repaired: false,
+    grounding_warnings: [],
+    highlight_squares: [],
+    arrows,
+  };
+}
+
+function renderVulnerabilityList(title: string, items: PieceVulnerability[]) {
+  if (items.length === 0) return null;
+  return (
+    <Stack gap={4}>
+      <Text size="xs" fw={600} c="dimmed">
+        {title}
+      </Text>
+      {items.map((vuln, idx) => {
+        const statusMeta = getVulnerabilityStatusMeta(vuln.status);
+        return (
+          <Group
+            key={`${vuln.color}-${vuln.square}-${vuln.status}-${idx}`}
+            gap={6}
+            wrap="wrap"
+            align="center"
+          >
+            <Badge size="xs" variant="light" color={statusMeta.color}>
+              {statusMeta.label}
+            </Badge>
+            <Text size="xs">
+              {formatPieceName(vuln.piece)} ({formatColorName(vuln.color)}) en{" "}
+              <Text span fw={700} ff="monospace">
+                {vuln.square}
+              </Text>
+            </Text>
+            {vuln.attackers.length > 0 && (
+              <Text size="xs" c="dimmed">
+                · attaqué par {vuln.attackers.join(", ")}
+              </Text>
+            )}
+            {vuln.defenders.length > 0 && (
+              <Text size="xs" c="dimmed">
+                · défendu par {vuln.defenders.join(", ")}
+              </Text>
+            )}
+          </Group>
+        );
+      })}
+    </Stack>
+  );
+}
+
+function renderMotifList(title: string, motifs: TacticalMotif[]) {
+  if (motifs.length === 0) return null;
+  return (
+    <Stack gap={4}>
+      <Text size="xs" fw={600} c="dimmed">
+        {title}
+      </Text>
+      {motifs.map((motif, idx) => {
+        const info = formatTacticalMotif(motif);
+        return (
+          <Group key={`${motif.kind}-${idx}`} gap={6} wrap="wrap" align="flex-start">
+            <Badge size="xs" variant="light" color={info.color}>
+              {info.badge}
+            </Badge>
+            <Text size="xs" style={{ flex: 1 }}>
+              {info.text}
+            </Text>
+          </Group>
+        );
+      })}
+    </Stack>
+  );
+}
+
+export function CoachBoardPanel() {
+  const store = useContext(TreeStateContext)!;
+  const root = useStore(store, (s) => s.root);
+  const position = useStore(store, (s) => s.position);
+  const setShapes = useStore(store, (s) => s.setShapes);
+  const setComment = useStore(store, (s) => s.setComment);
+
+  const activeTab = useAtomValue(activeTabAtom);
+  const tabMoments = useAtomValue(coachTabMomentsAtom);
+  const linkedMoment = activeTab ? (tabMoments[activeTab] ?? null) : null;
+
+  const currentNode = useMemo(() => getNodeAtPath(root, position), [root, position]);
+  const parentNode = useMemo(
+    () => (position.length > 0 ? getNodeAtPath(root, position.slice(0, -1)) : null),
+    [root, position],
+  );
+
+  const moves = useMemo(() => getVariationLine(root, position), [root, position]);
+  const parentMoves = useMemo(
+    () => (position.length > 0 ? moves.slice(0, -1) : null),
+    [moves, position.length],
+  );
+
+  const currentFen = currentNode.fen;
+  const parentFen = parentNode?.fen ?? null;
+
+  const liveEngineMovesAtom = useMemo(
+    () =>
+      atom((get) =>
+        pickDeepestEngineMoves(get, get(activeTabAtom), get(enginesAtom), [
+          `${root.fen}:${moves.join(",")}`,
+          `${currentFen}:`,
+          currentFen,
+        ]),
+      ),
+    [root.fen, moves, currentFen],
+  );
+
+  const parentLiveEngineMovesAtom = useMemo(
+    () =>
+      atom((get) => {
+        if (parentMoves === null || parentFen === null) return null;
+        return pickDeepestEngineMoves(get, get(activeTabAtom), get(enginesAtom), [
+          `${root.fen}:${parentMoves.join(",")}`,
+          `${parentFen}:`,
+          parentFen,
+        ]);
+      }),
+    [root.fen, parentMoves, parentFen],
+  );
+
+  const liveEngineMoves = useAtomValue(liveEngineMovesAtom);
+  const parentLiveEngineMoves = useAtomValue(parentLiveEngineMovesAtom);
+
+  const context = useMemo(
+    () =>
+      resolveBoardCoachContext({
+        root,
+        position,
+        linkedMoment,
+        liveEngineMoves,
+        parentLiveEngineMoves,
+      }),
+    [root, position, linkedMoment, liveEngineMoves, parentLiveEngineMoves],
+  );
+
+  const contextKey =
+    context.kind === "moment"
+      ? `moment:${activeTab ?? ""}:${context.moment.id}`
+      : `position:${activeTab ?? ""}:${position.join(".")}:${currentFen}`;
+
+  const contextKeyRef = useRef(contextKey);
+  useEffect(() => {
+    contextKeyRef.current = contextKey;
+  }, [contextKey]);
+
+  const defaultMode: CoachExplainMode =
+    context.kind === "moment" && context.preferredMode === "socratic_hint"
+      ? "socratic_hint"
+      : "explain";
+
+  const [modeOverride, setModeOverride] = useState<{
+    key: string;
+    mode: CoachExplainMode;
+  } | null>(null);
+  const mode: CoachExplainMode = modeOverride?.key === contextKey ? modeOverride.mode : defaultMode;
+
+  const [socraticState, setSocraticState] = useState<{
+    key: string;
+    hintLevel: SocraticLevel;
+    level3Revealed: boolean;
+  }>({
+    key: "",
+    hintLevel: 1,
+    level3Revealed: false,
+  });
+  const hintLevel: SocraticLevel =
+    socraticState.key === contextKey ? socraticState.hintLevel : 1;
+  const level3Revealed =
+    socraticState.key === contextKey ? socraticState.level3Revealed : false;
+
+  // CRITICAL ANTI-SPOILER: hide solution, move comparison, evals, tags & deterministic facts
+  // throughout Socratic L1–L2 and before Level 3 has actually been revealed.
+  const isSpoilerProtected =
+    mode === "socratic_hint" && !(hintLevel === 3 && level3Revealed);
+
+  const [resultsByKey, setResultsByKey] = useState<Record<string, CoachExplanationResult>>({});
+  const [explainLoading, setExplainLoading] = useState<{
+    key: string;
+    hintLevel: SocraticLevel | null;
+  } | null>(null);
+  const [explainErrorState, setExplainErrorState] = useState<{
+    key: string;
+    message: string;
+  } | null>(null);
+
+  const [conceptsExpandedState, setConceptsExpandedState] = useState<{
+    key: string;
+    expanded: boolean;
+  }>({ key: "", expanded: false });
+  const conceptsExpanded =
+    !isSpoilerProtected &&
+    conceptsExpandedState.key === contextKey &&
+    conceptsExpandedState.expanded;
+
+  const [conceptsByKey, setConceptsByKey] = useState<Record<string, MoveComparisonConcepts>>({});
+  const [conceptsLoadingKey, setConceptsLoadingKey] = useState<string | null>(null);
+  const [conceptsErrorState, setConceptsErrorState] = useState<{
+    key: string;
+    message: string;
+  } | null>(null);
+
+  const explainReqIdRef = useRef(0);
+  const conceptsReqIdRef = useRef(0);
+
+  const activeRequestKey =
+    mode === "socratic_hint"
+      ? `${contextKey}::socratic_hint::${hintLevel}`
+      : `${contextKey}::${mode}::0`;
+
+  const cachedMomentResult = useMemo(() => {
+    if (context.kind !== "moment" || mode !== "explain") return null;
+    return buildCachedMomentExplanation(context.moment);
+  }, [context, mode]);
+
+  const activeResult: CoachExplanationResult | null =
+    resultsByKey[activeRequestKey] ?? cachedMomentResult;
+
+  const isLoading = explainLoading?.key === contextKey;
+  const pendingHintLevel = isLoading ? explainLoading.hintLevel : null;
+  const explainError =
+    explainErrorState?.key === contextKey ? explainErrorState.message : null;
+
+  const activeConcepts = conceptsByKey[contextKey] ?? null;
+  const conceptsLoading = conceptsLoadingKey === contextKey;
+  const conceptsError =
+    conceptsErrorState?.key === contextKey ? conceptsErrorState.message : null;
+
+  const isAlreadyInComment = Boolean(
+    activeResult &&
+      activeResult.explanation_md.trim().length > 0 &&
+      currentNode.comment.trim().includes(activeResult.explanation_md.trim()),
+  );
+
+  const handleModeChange = (value: string) => {
+    const nextMode = value as CoachExplainMode;
+    setModeOverride({ key: contextKey, mode: nextMode });
+    setExplainErrorState(null);
+    if (nextMode === "socratic_hint") {
+      const currentLevel = socraticState.key === contextKey ? socraticState.hintLevel : 1;
+      const revealed = socraticState.key === contextKey && socraticState.level3Revealed;
+      if (currentLevel !== 3 || !revealed) {
+        setShapes([]);
+      }
+    }
+  };
+
+  const runExplanation = async (
+    targetMode: CoachExplainMode,
+    options?: { hintLevel?: SocraticLevel; forceRegenerate?: boolean; autoApplyShapes?: boolean },
+  ) => {
+    const targetHintLevel =
+      targetMode === "socratic_hint" ? (options?.hintLevel ?? 1) : null;
+    const capturedKey = contextKey;
+    const reqKey =
+      targetMode === "socratic_hint"
+        ? `${capturedKey}::socratic_hint::${targetHintLevel}`
+        : `${capturedKey}::${targetMode}::0`;
+
+    const reqId = explainReqIdRef.current + 1;
+    explainReqIdRef.current = reqId;
+
+    if (targetMode === "socratic_hint" && targetHintLevel !== null) {
+      setSocraticState((prev) => ({
+        key: capturedKey,
+        hintLevel: targetHintLevel,
+        level3Revealed: prev.key === capturedKey ? prev.level3Revealed : false,
+      }));
+    }
+
+    setExplainLoading({ key: capturedKey, hintLevel: targetHintLevel });
+    setExplainErrorState(null);
+
+    try {
+      const result =
+        context.kind === "moment"
+          ? unwrap(
+              await commands.coachExplainMoment({
+                moment_id: context.moment.id,
+                mode: targetMode,
+                hint_level: targetHintLevel,
+                force_regenerate: Boolean(options?.forceRegenerate),
+              }),
+            )
+          : unwrap(
+              await commands.coachExplainPosition({
+                concepts_input: context.conceptsInput,
+                mode: targetMode,
+                hint_level: targetHintLevel,
+              }),
+            );
+
+      if (explainReqIdRef.current !== reqId || contextKeyRef.current !== capturedKey) {
+        return;
+      }
+
+      setResultsByKey((prev) => ({
+        ...prev,
+        [reqKey]: result,
+      }));
+
+      if (targetMode === "socratic_hint" && targetHintLevel === 3) {
+        setSocraticState({
+          key: capturedKey,
+          hintLevel: 3,
+          level3Revealed: true,
+        });
+      }
+
+      if (options?.autoApplyShapes) {
+        applyBoardShapes(
+          setShapes,
+          buildExplanationShapes(result, targetMode, targetHintLevel),
+        );
+      }
+    } catch (err) {
+      if (explainReqIdRef.current !== reqId || contextKeyRef.current !== capturedKey) {
+        return;
+      }
+      setExplainErrorState({
+        key: capturedKey,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (explainReqIdRef.current === reqId) {
+        setExplainLoading(null);
+      }
+    }
+  };
+
+  const loadDeterministicConcepts = async (forceRefresh = false) => {
+    const capturedKey = contextKey;
+    if (!forceRefresh && conceptsByKey[capturedKey]) return;
+
+    const reqId = conceptsReqIdRef.current + 1;
+    conceptsReqIdRef.current = reqId;
+    setConceptsLoadingKey(capturedKey);
+    setConceptsErrorState(null);
+
+    try {
+      const data =
+        context.kind === "moment"
+          ? unwrap(await commands.coachGetMomentConcepts(context.moment.id, false))
+          : unwrap(await commands.coachExtractPositionConcepts(context.conceptsInput));
+
+      if (conceptsReqIdRef.current !== reqId || contextKeyRef.current !== capturedKey) {
+        return;
+      }
+      setConceptsByKey((prev) => ({
+        ...prev,
+        [capturedKey]: data,
+      }));
+    } catch (err) {
+      if (conceptsReqIdRef.current !== reqId || contextKeyRef.current !== capturedKey) {
+        return;
+      }
+      setConceptsErrorState({
+        key: capturedKey,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (conceptsReqIdRef.current === reqId) {
+        setConceptsLoadingKey(null);
+      }
+    }
+  };
+
+  const handleToggleConcepts = () => {
+    if (isSpoilerProtected) return;
+    const nextExpanded = !conceptsExpanded;
+    setConceptsExpandedState({ key: contextKey, expanded: nextExpanded });
+    if (nextExpanded && !activeConcepts) {
+      void loadDeterministicConcepts(false);
+    }
+  };
+
+  const handleApplyShapes = () => {
+    if (!activeResult) return;
+    applyBoardShapes(
+      setShapes,
+      buildExplanationShapes(
+        activeResult,
+        mode,
+        mode === "socratic_hint" ? hintLevel : null,
+      ),
+    );
+  };
+
+  const handleAddToPgnComment = () => {
+    if (!activeResult) return;
+    const addition = activeResult.explanation_md.trim();
+    if (!addition) return;
+
+    const existing = currentNode.comment.trim();
+    if (existing.includes(addition)) {
+      return;
+    }
+    setComment(existing ? `${existing}\n\n${addition}` : addition);
+  };
+
+  const primaryActionLabel =
+    mode === "compare_plans"
+      ? "Comparer les plans"
+      : context.kind === "position" && !context.hasMove
+        ? "Analyser cette position"
+        : "Expliquer ce coup";
+
+  return (
+    <ScrollArea h="100%" p="sm">
+      <Stack gap="sm">
+        {/* 1. Compact Context Header */}
+        <Paper withBorder p="xs" radius="md">
+          {context.kind === "moment" ? (
+            <Stack gap={6}>
+              <Group gap={6} wrap="wrap" align="center">
+                <Badge color="blue" variant="light" size="sm">
+                  Moment critique · coup {formatMoveNumber(context.moment.ply)}
+                </Badge>
+                <Badge
+                  variant="outline"
+                  size="xs"
+                  color={context.moment.player_color === "black" ? "dark" : "gray"}
+                >
+                  {context.moment.player_color === "black" ? "Noirs" : "Blancs"}
+                </Badge>
+                <Badge
+                  color={getPhaseMeta(context.moment.phase).color}
+                  variant="light"
+                  size="xs"
+                >
+                  {getPhaseMeta(context.moment.phase).label}
+                </Badge>
+                {!isSpoilerProtected && (
+                  <Badge
+                    color={getSeverityMeta(context.moment.severity).color}
+                    variant="filled"
+                    size="xs"
+                  >
+                    {getSeverityMeta(context.moment.severity).label} (-
+                    {context.moment.win_chance_loss.toFixed(1)}% WC)
+                  </Badge>
+                )}
+              </Group>
+
+              {isSpoilerProtected ? (
+                <Group gap={6} wrap="nowrap" align="center">
+                  <IconLock size={13} />
+                  <Text size="xs" c="dimmed">
+                    Mode Socratique : coup joué, meilleur coup, évaluations et tags masqués
+                    jusqu&apos;à l&apos;étape 3.
+                  </Text>
+                </Group>
+              ) : (
+                <>
+                  <Group gap="xs" wrap="wrap" align="center">
+                    <Badge color="red" variant="light" size="sm" tt="none">
+                      Joué : {context.moment.played_san}
+                    </Badge>
+                    <IconArrowRight size={13} />
+                    <Badge color="teal" variant="light" size="sm" tt="none">
+                      Meilleur : {context.moment.best_san}
+                    </Badge>
+                    <Text size="xs" fw={600} ff="monospace" c="dimmed">
+                      {formatCoachScoreCp(context.moment.eval_before_cp)} →{" "}
+                      {formatCoachScoreCp(context.moment.eval_after_cp)}
+                    </Text>
+                  </Group>
+
+                  {context.moment.tactical_tags.length > 0 && (
+                    <Group gap={4} wrap="wrap">
+                      {context.moment.tactical_tags.map((tag) => {
+                        const meta = getTagMeta(tag);
+                        return (
+                          <Badge key={tag} size="xs" variant="light" color={meta.color}>
+                            {meta.label}
+                          </Badge>
+                        );
+                      })}
+                    </Group>
+                  )}
+                </>
+              )}
+            </Stack>
+          ) : (
+            <Stack gap={6}>
+              <Group gap={6} wrap="wrap" align="center">
+                <Badge color="gray" variant="light" size="sm">
+                  Position libre
+                </Badge>
+                {context.hasMove && context.playedSan && (
+                  <Badge color="blue" variant="outline" size="xs" tt="none">
+                    Coup : {context.playedSan}
+                  </Badge>
+                )}
+                {context.hasEngineLine && (
+                  <Badge
+                    color={context.engineSource === "live_engine" ? "teal" : "violet"}
+                    variant="light"
+                    size="xs"
+                    leftSection={<IconCpu size={11} />}
+                  >
+                    {context.engineSource === "live_engine"
+                      ? "Ligne moteur en direct"
+                      : "Ligne variante"}
+                  </Badge>
+                )}
+                {!isSpoilerProtected && context.hasEngineLine && context.bestSan && (
+                  <Badge color="teal" variant="light" size="xs" tt="none">
+                    Réf. : {context.bestSan}
+                  </Badge>
+                )}
+              </Group>
+
+              {!context.hasEngineLine && (
+                <Group gap={6} wrap="nowrap" align="flex-start">
+                  <IconInfoCircle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <Text size="xs" c="dimmed">
+                    Activez un moteur dans l&apos;onglet <Text span fw={600}>Analyse</Text> pour
+                    enrichir les explications avec une variante de référence.
+                  </Text>
+                </Group>
+              )}
+            </Stack>
+          )}
+        </Paper>
+
+        {/* 2. Mode Selector */}
+        <SegmentedControl
+          fullWidth
+          size="xs"
+          value={mode}
+          onChange={handleModeChange}
+          data={[
+            { value: "explain", label: "Explication" },
+            { value: "socratic_hint", label: "Socratique" },
+            { value: "compare_plans", label: "Comparer les plans" },
+          ]}
+        />
+
+        {/* 3. Mode Actions */}
+        {mode === "socratic_hint" ? (
+          <Paper withBorder p="xs" radius="md">
+            <Stack gap="xs">
+              <Text size="xs" c="dimmed">
+                Indices progressifs sans spoiler : avancez étape par étape.
+              </Text>
+              <Group gap="xs" grow>
+                <Button
+                  size="xs"
+                  variant={hintLevel === 1 ? "filled" : "light"}
+                  color="blue"
+                  leftSection={<IconBulb size={14} />}
+                  loading={pendingHintLevel === 1}
+                  disabled={isLoading && pendingHintLevel !== 1}
+                  onClick={() =>
+                    void runExplanation("socratic_hint", {
+                      hintLevel: 1,
+                      autoApplyShapes: true,
+                    })
+                  }
+                >
+                  1. Thème
+                </Button>
+                <Button
+                  size="xs"
+                  variant={hintLevel === 2 ? "filled" : "light"}
+                  color="yellow"
+                  leftSection={<IconCircleDot size={14} />}
+                  loading={pendingHintLevel === 2}
+                  disabled={isLoading && pendingHintLevel !== 2}
+                  onClick={() =>
+                    void runExplanation("socratic_hint", {
+                      hintLevel: 2,
+                      autoApplyShapes: true,
+                    })
+                  }
+                >
+                  2. Zone clé (cercles)
+                </Button>
+                <Button
+                  size="xs"
+                  variant={hintLevel === 3 && level3Revealed ? "filled" : "light"}
+                  color="teal"
+                  leftSection={<IconTargetArrow size={14} />}
+                  loading={pendingHintLevel === 3}
+                  disabled={isLoading && pendingHintLevel !== 3}
+                  onClick={() =>
+                    void runExplanation("socratic_hint", {
+                      hintLevel: 3,
+                      autoApplyShapes: true,
+                    })
+                  }
+                >
+                  3. Solution (flèches)
+                </Button>
+              </Group>
+            </Stack>
+          </Paper>
+        ) : (
+          <Group gap="xs" wrap="wrap">
+            <Button
+              size="xs"
+              flex={1}
+              leftSection={
+                mode === "compare_plans" ? (
+                  <IconArrowsDiff size={14} />
+                ) : (
+                  <IconSparkles size={14} />
+                )
+              }
+              loading={isLoading}
+              onClick={() => void runExplanation(mode)}
+            >
+              {primaryActionLabel}
+            </Button>
+
+            {context.kind === "moment" && activeResult?.from_cache && (
+              <Button
+                size="xs"
+                variant="light"
+                color="gray"
+                leftSection={<IconRefresh size={14} />}
+                loading={isLoading}
+                onClick={() => void runExplanation(mode, { forceRegenerate: true })}
+              >
+                Régénérer
+              </Button>
+            )}
+          </Group>
+        )}
+
+        {/* Board Visual & PGN Comment Controls */}
+        <Group gap="xs" wrap="wrap">
+          {activeResult && (
+            <Button
+              size="xs"
+              variant="light"
+              leftSection={<IconEye size={14} />}
+              onClick={handleApplyShapes}
+            >
+              Afficher sur l&apos;échiquier
+            </Button>
+          )}
+          <Button
+            size="xs"
+            variant="default"
+            leftSection={<IconEraser size={14} />}
+            onClick={() => setShapes([])}
+          >
+            Effacer les flèches
+          </Button>
+          {activeResult && (
+            <Button
+              size="xs"
+              variant="light"
+              color={isAlreadyInComment ? "teal" : "blue"}
+              leftSection={
+                isAlreadyInComment ? <IconCheck size={14} /> : <IconMessagePlus size={14} />
+              }
+              onClick={handleAddToPgnComment}
+            >
+              {isAlreadyInComment ? "Ajouté au PGN" : "Ajouter au commentaire PGN"}
+            </Button>
+          )}
+        </Group>
+
+        {/* 4. Error Banner */}
+        {explainError && (
+          <Alert color="red" variant="light" title="Impossible de générer l'explication">
+            <Text size="xs">{explainError}</Text>
+          </Alert>
+        )}
+
+        {/* 5. Result Zone */}
+        {activeResult ? (
+          <Stack gap="xs">
+            <Group gap={6} wrap="wrap">
+              <Badge size="xs" variant="light" color="gray" tt="none">
+                {activeResult.provider_used} · {activeResult.model_used}
+              </Badge>
+              {activeResult.from_cache && (
+                <Badge size="xs" variant="light" color="blue">
+                  Cache
+                </Badge>
+              )}
+              {activeResult.used_fallback && (
+                <Badge size="xs" variant="light" color="orange">
+                  Mode hors-ligne
+                </Badge>
+              )}
+              {activeResult.repaired && (
+                <Badge size="xs" variant="light" color="teal">
+                  Auto-réparé
+                </Badge>
+              )}
+            </Group>
+
+            {activeResult.grounding_warnings.length > 0 && (
+              <Alert
+                color="yellow"
+                variant="light"
+                p="xs"
+                icon={<IconAlertTriangle size={15} />}
+              >
+                <Stack gap={2}>
+                  <Text size="xs" fw={600}>
+                    Avertissements de vérification ({activeResult.grounding_warnings.length})
+                  </Text>
+                  {activeResult.grounding_warnings.map((warning, idx) => (
+                    <Text key={`${warning}-${idx}`} size="xs">
+                      • {warning}
+                    </Text>
+                  ))}
+                </Stack>
+              </Alert>
+            )}
+
+            <Paper withBorder p="sm" radius="md">
+              <CoachMarkdown content={activeResult.explanation_md} />
+            </Paper>
+          </Stack>
+        ) : (
+          !isLoading &&
+          !explainError && (
+            <Paper withBorder p="sm" radius="md">
+              <Text size="xs" c="dimmed">
+                {mode === "socratic_hint"
+                  ? "Cliquez sur « 1. Thème » pour démarrer l'exercice guidé sans spoiler."
+                  : mode === "compare_plans"
+                    ? "Cliquez sur « Comparer les plans » pour confronter les idées stratégiques de la position."
+                    : "Cliquez sur le bouton ci-dessus pour obtenir une explication ancrée sur les faits échiquéens."}
+              </Text>
+            </Paper>
+          )
+        )}
+
+        {/* 6. Collapsible Deterministic Chess Facts */}
+        {isSpoilerProtected ? (
+          <Paper withBorder p="xs" radius="md">
+            <Group gap={6} wrap="nowrap" align="center">
+              <IconLock size={14} />
+              <Text size="xs" c="dimmed">
+                Faits échiquéens déterministes masqués en mode Socratique (débloqués à
+                l&apos;étape 3).
+              </Text>
+            </Group>
+          </Paper>
+        ) : (
+          <Paper withBorder p="xs" radius="md">
+            <Group justify="space-between" align="center" wrap="nowrap">
+              <UnstyledButton onClick={handleToggleConcepts} style={{ flex: 1 }}>
+                <Group gap={6} wrap="nowrap">
+                  {conceptsExpanded ? (
+                    <IconChevronDown size={15} />
+                  ) : (
+                    <IconChevronRight size={15} />
+                  )}
+                  <Text size="xs" fw={600}>
+                    Faits échiquéens déterministes
+                  </Text>
+                </Group>
+              </UnstyledButton>
+
+              {conceptsExpanded && (
+                <Tooltip label="Actualiser les faits">
+                  <ActionIcon
+                    size="xs"
+                    variant="subtle"
+                    color="gray"
+                    loading={conceptsLoading}
+                    onClick={() => void loadDeterministicConcepts(true)}
+                    aria-label="Actualiser les faits échiquéens"
+                  >
+                    <IconRefresh size={13} />
+                  </ActionIcon>
+                </Tooltip>
+              )}
+            </Group>
+
+            <Collapse expanded={conceptsExpanded}>
+              <Stack gap="xs" pt="xs">
+                <Divider />
+
+                {conceptsLoading && !activeConcepts ? (
+                  <Group gap="xs" py="xs">
+                    <Loader size="xs" />
+                    <Text size="xs" c="dimmed">
+                      Extraction des faits déterministes…
+                    </Text>
+                  </Group>
+                ) : conceptsError ? (
+                  <Alert color="red" variant="light" p="xs">
+                    <Text size="xs">{conceptsError}</Text>
+                  </Alert>
+                ) : activeConcepts ? (
+                  <Stack gap="sm">
+                    {/* Deltas */}
+                    <Stack gap={6}>
+                      <Text size="xs" fw={700}>
+                        Différences clés ({activeConcepts.deltas.length})
+                      </Text>
+                      {activeConcepts.deltas.length === 0 ? (
+                        <Text size="xs" c="dimmed">
+                          Aucun delta tactique ou structurel majeur détecté.
+                        </Text>
+                      ) : (
+                        activeConcepts.deltas.map((delta, idx) => {
+                          const catMeta = getDeltaCategoryMeta(delta.category);
+                          const polMeta = getDeltaPolarityMeta(delta.polarity);
+                          return (
+                            <Paper key={`${delta.code}-${idx}`} withBorder p={6} radius="sm">
+                              <Stack gap={4}>
+                                <Group gap={4} wrap="wrap">
+                                  <Badge size="xs" variant="light" color={catMeta.color}>
+                                    {catMeta.label}
+                                  </Badge>
+                                  <Badge size="xs" variant="dot" color={polMeta.color}>
+                                    {polMeta.label}
+                                  </Badge>
+                                  {delta.squares.map((sq) => (
+                                    <Badge
+                                      key={sq}
+                                      size="xs"
+                                      variant="outline"
+                                      color="gray"
+                                      tt="none"
+                                      ff="monospace"
+                                    >
+                                      {sq}
+                                    </Badge>
+                                  ))}
+                                </Group>
+                                <Text size="xs">{delta.fact}</Text>
+                              </Stack>
+                            </Paper>
+                          );
+                        })
+                      )}
+                    </Stack>
+
+                    {/* PV Outcome */}
+                    {activeConcepts.pv_outcome && (
+                      <Stack gap={4}>
+                        <Text size="xs" fw={700}>
+                          Issue de la variante principale
+                        </Text>
+                        <Group gap={6} wrap="wrap">
+                          <Badge
+                            size="xs"
+                            variant="light"
+                            color={
+                              activeConcepts.pv_outcome.material_delta_for_mover > 0
+                                ? "teal"
+                                : activeConcepts.pv_outcome.material_delta_for_mover < 0
+                                  ? "red"
+                                  : "gray"
+                            }
+                          >
+                            Matériel :{" "}
+                            {activeConcepts.pv_outcome.material_delta_for_mover > 0 ? "+" : ""}
+                            {activeConcepts.pv_outcome.material_delta_for_mover}
+                          </Badge>
+                          {activeConcepts.pv_outcome.ends_in_checkmate && (
+                            <Badge size="xs" variant="filled" color="red">
+                              Mat forcé
+                            </Badge>
+                          )}
+                          {activeConcepts.pv_outcome.checks_count > 0 && (
+                            <Badge size="xs" variant="outline" color="orange">
+                              {activeConcepts.pv_outcome.checks_count} échec
+                              {activeConcepts.pv_outcome.checks_count > 1 ? "s" : ""}
+                            </Badge>
+                          )}
+                        </Group>
+                        {activeConcepts.pv_outcome.pv_san.length > 0 && (
+                          <Text size="xs" ff="monospace" c="dimmed">
+                            {activeConcepts.pv_outcome.pv_san.join(" ")}
+                          </Text>
+                        )}
+                      </Stack>
+                    )}
+
+                    {/* Vulnerabilities */}
+                    <Stack gap={6}>
+                      <Text size="xs" fw={700}>
+                        Pièces vulnérables
+                      </Text>
+                      {activeConcepts.before.vulnerabilities.length === 0 &&
+                      (activeConcepts.after_played?.vulnerabilities.length ?? 0) === 0 ? (
+                        <Text size="xs" c="dimmed">
+                          Aucune pièce en prise ou sous-défendue détectée.
+                        </Text>
+                      ) : (
+                        <>
+                          {renderVulnerabilityList(
+                            "Position avant le coup",
+                            activeConcepts.before.vulnerabilities,
+                          )}
+                          {activeConcepts.after_played &&
+                            renderVulnerabilityList(
+                              "Après le coup joué",
+                              activeConcepts.after_played.vulnerabilities,
+                            )}
+                        </>
+                      )}
+                    </Stack>
+
+                    {/* Tactical Motifs */}
+                    <Stack gap={6}>
+                      <Text size="xs" fw={700}>
+                        Motifs tactiques
+                      </Text>
+                      {activeConcepts.before.tactical_motifs.length === 0 &&
+                      (activeConcepts.after_played?.tactical_motifs.length ?? 0) === 0 ? (
+                        <Text size="xs" c="dimmed">
+                          Aucun motif tactique (clouage, fourchette, surcharge) détecté.
+                        </Text>
+                      ) : (
+                        <>
+                          {renderMotifList(
+                            "Position avant le coup",
+                            activeConcepts.before.tactical_motifs,
+                          )}
+                          {activeConcepts.after_played &&
+                            renderMotifList(
+                              "Après le coup joué",
+                              activeConcepts.after_played.tactical_motifs,
+                            )}
+                        </>
+                      )}
+                    </Stack>
+                  </Stack>
+                ) : null}
+              </Stack>
+            </Collapse>
+          </Paper>
+        )}
+      </Stack>
+    </ScrollArea>
+  );
+}
+
+export default CoachBoardPanel;

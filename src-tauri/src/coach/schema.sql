@@ -68,3 +68,32 @@ CREATE TABLE IF NOT EXISTS srs_cards (
     state VARCHAR NOT NULL DEFAULT 'new',
     last_review TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS srs_review_logs (
+    id VARCHAR PRIMARY KEY,
+    moment_id VARCHAR NOT NULL,
+    rating VARCHAR NOT NULL,
+    wrong_attempts INTEGER NOT NULL DEFAULT 0,
+    hint_level_used INTEGER NOT NULL DEFAULT 0,
+    solve_time_sec DOUBLE,
+    reviewed_at TIMESTAMP NOT NULL DEFAULT current_timestamp
+);
+
+CREATE TABLE IF NOT EXISTS explorer_cache (
+    cache_key VARCHAR PRIMARY KEY,
+    response_json VARCHAR NOT NULL,
+    fetched_at TIMESTAMP NOT NULL DEFAULT current_timestamp
+);
+
+CREATE TABLE IF NOT EXISTS repertoire_sheets (
+    sheet_key VARCHAR PRIMARY KEY,
+    fen VARCHAR NOT NULL,
+    player_color VARCHAR NOT NULL,
+    opening_eco VARCHAR,
+    opening_name VARCHAR,
+    line_san VARCHAR NOT NULL,
+    sheet_md VARCHAR NOT NULL,
+    provider_used VARCHAR NOT NULL,
+    model_used VARCHAR NOT NULL,
+    generated_at TIMESTAMP NOT NULL DEFAULT current_timestamp
+);

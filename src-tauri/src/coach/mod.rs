@@ -1,9 +1,15 @@
 pub mod analyzer;
+pub mod classifier;
+pub mod concepts;
+pub mod diagnostics;
+pub mod llm;
 pub mod metrics;
 pub mod reader;
+pub mod repertoire;
+pub mod srs;
 pub mod store;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -15,6 +21,32 @@ use crate::{
     AppState,
 };
 
+pub use concepts::{ConceptExtractInput, MoveComparisonConcepts};
+pub use diagnostics::{
+    CoachDiagnosticFilter, CoachDiagnosticReport, CoachMomentsFilter, CriticalMomentItem,
+};
+pub use llm::{
+    CoachExplainMomentRequest, CoachExplainPositionRequest, CoachExplanationResult,
+    CoachLlmConfigInput, CoachLlmConfigView, CoachLlmConnectionStatus,
+};
+#[allow(unused_imports)]
+pub use llm::ConceptArrow;
+pub use repertoire::{
+    RepertoireAuditReport, RepertoireAuditRequest, RepertoireFileInfo, RepertoireSheetRequest,
+    RepertoireSheetResult,
+};
+#[allow(unused_imports)]
+pub use repertoire::{
+    ExplorerMoveOption, ExplorerPositionStats, RepertoireAuditSummary, RepertoireGap,
+    RepertoirePruningCandidate,
+};
+pub use srs::{
+    SimilarPuzzleItem, SimilarPuzzlesRequest, SrsCheckMoveRequest, SrsMoveCheckResult,
+    SrsQueueRequest, SrsQueueResponse, SrsReviewRequest, SrsReviewResult, SrsSyncRequest,
+    SrsSyncResult,
+};
+#[allow(unused_imports)]
+pub use srs::{SrsDeckStats, SrsIntervalPreview, SrsQueueCard};
 pub use store::CoachState;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -131,4 +163,410 @@ pub async fn coach_cancel_batch_analysis(
     state: tauri::State<'_, AppState>,
 ) -> Result<bool, Error> {
     Ok(state.coach.cancel_batch())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_get_diagnostic_report(
+    filter: CoachDiagnosticFilter,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<CoachDiagnosticReport, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| {
+            diagnostics::build_diagnostic_report(store.conn(), &filter)
+        })
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_list_critical_moments(
+    filter: CoachMomentsFilter,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<CriticalMomentItem>, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| {
+            diagnostics::list_critical_moments(store.conn(), &filter)
+        })
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_reclassify_moments(
+    player_name: Option<String>,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<u32, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| {
+            store.reclassify_moments(player_name.as_deref())
+        })
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_get_moment_concepts(
+    moment_id: String,
+    force_recompute: bool,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<MoveComparisonConcepts, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| {
+            store.get_or_compute_moment_concepts(&moment_id, force_recompute)
+        })
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_extract_position_concepts(
+    input: ConceptExtractInput,
+) -> Result<MoveComparisonConcepts, Error> {
+    concepts::extract_move_comparison(&input)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_get_llm_config(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<CoachLlmConfigView, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| store.get_llm_config())
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_save_llm_config(
+    config: CoachLlmConfigInput,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<CoachLlmConfigView, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| store.save_llm_config(&config))
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_test_llm_connection(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<CoachLlmConnectionStatus, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    let runtime_config = tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| store.get_llm_runtime_config())
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))??;
+
+    Ok(llm::test_connection(&runtime_config).await)
+}
+
+/// Orchestrates moment explanation with DuckDB caching without ever holding the
+/// `CoachStore` lock (and non-`Send` DuckDB `Connection` guard) across `.await`.
+pub async fn run_explain_moment_with_state<T: llm::LlmTransport>(
+    coach_state: &CoachState,
+    db_path: &Path,
+    transport: &T,
+    request: &CoachExplainMomentRequest,
+) -> Result<CoachExplanationResult, Error> {
+    let parsed_mode = llm::CoachExplainMode::parse(&request.mode, request.hint_level)?;
+    let is_explain_mode = parsed_mode == llm::CoachExplainMode::Explain;
+    let check_cache = is_explain_mode && !request.force_regenerate;
+
+    let state_for_load = coach_state.clone();
+    let db_path_for_load = db_path.to_path_buf();
+    let moment_id_for_load = request.moment_id.clone();
+
+    let (runtime_config, concepts, extract_input, cached_explanation) =
+        tokio::task::spawn_blocking(move || {
+            state_for_load.with_store(&db_path_for_load, |store| {
+                let runtime_config = store.get_llm_runtime_config()?;
+                let concepts = store.get_or_compute_moment_concepts(&moment_id_for_load, false)?;
+                let ctx = store
+                    .get_moment_for_concepts(&moment_id_for_load)?
+                    .ok_or_else(|| {
+                        Error::GameNotFound(format!("critical moment {moment_id_for_load}"))
+                    })?;
+                let extract_input = ctx.to_extract_input();
+                let cached = if check_cache {
+                    store.get_moment_explanation(&moment_id_for_load)?
+                } else {
+                    None
+                };
+                Ok((runtime_config, concepts, extract_input, cached))
+            })
+        })
+        .await
+        .map_err(|err| std::io::Error::other(err.to_string()))??;
+
+    if let Some(cached_md) = cached_explanation {
+        let (highlight_squares, arrows) =
+            llm::extract_visual_metadata(&concepts, &extract_input, llm::CoachExplainMode::Explain);
+        return Ok(CoachExplanationResult {
+            mode: "explain".to_string(),
+            hint_level: None,
+            explanation_md: cached_md,
+            provider_used: "cache".to_string(),
+            model_used: runtime_config.model,
+            from_cache: true,
+            used_fallback: false,
+            repaired: false,
+            grounding_warnings: Vec::new(),
+            highlight_squares,
+            arrows,
+        });
+    }
+
+    let result = llm::generate_explanation(
+        transport,
+        &runtime_config,
+        &concepts,
+        &extract_input,
+        &request.mode,
+        request.hint_level,
+    )
+    .await?;
+
+    if is_explain_mode && !result.used_fallback && result.grounding_warnings.is_empty() {
+        let state_for_save = coach_state.clone();
+        let db_path_for_save = db_path.to_path_buf();
+        let moment_id_for_save = request.moment_id.clone();
+        let explanation_to_save = result.explanation_md.clone();
+
+        tokio::task::spawn_blocking(move || {
+            state_for_save.with_store(&db_path_for_save, |store| {
+                store.save_moment_explanation(&moment_id_for_save, &explanation_to_save)
+            })
+        })
+        .await
+        .map_err(|err| std::io::Error::other(err.to_string()))??;
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_explain_moment(
+    request: CoachExplainMomentRequest,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<CoachExplanationResult, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let transport = llm::HttpLlmTransport;
+    run_explain_moment_with_state(&state.coach, &db_path, &transport, &request).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_explain_position(
+    request: CoachExplainPositionRequest,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<CoachExplanationResult, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    let runtime_config = tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| store.get_llm_runtime_config())
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))??;
+
+    let concepts = concepts::extract_move_comparison(&request.concepts_input)?;
+    let transport = llm::HttpLlmTransport;
+    llm::generate_explanation(
+        &transport,
+        &runtime_config,
+        &concepts,
+        &request.concepts_input,
+        &request.mode,
+        request.hint_level,
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_sync_srs_deck(
+    request: SrsSyncRequest,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<SrsSyncResult, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| store.sync_srs_deck(&request))
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_get_srs_queue(
+    request: SrsQueueRequest,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<SrsQueueResponse, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| store.get_srs_queue(&request))
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_check_srs_move(
+    request: SrsCheckMoveRequest,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<SrsMoveCheckResult, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| store.check_srs_move(&request))
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_submit_srs_review(
+    request: SrsReviewRequest,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<SrsReviewResult, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| store.submit_srs_review(&request))
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_manage_srs_card(
+    moment_id: String,
+    action: String,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| store.manage_srs_card(&moment_id, &action))
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_find_similar_puzzles(
+    request: SimilarPuzzlesRequest,
+) -> Result<Vec<SimilarPuzzleItem>, Error> {
+    let tolerance = request.rating_tolerance.filter(|&t| t > 0).unwrap_or(200);
+    let limit = request.limit.filter(|&l| l > 0).unwrap_or(10);
+
+    tokio::task::spawn_blocking(move || {
+        srs::find_similar_puzzles(
+            &request.puzzle_db_path,
+            &request.tags,
+            request.target_rating,
+            tolerance,
+            limit,
+        )
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_list_repertoire_files(
+    documents_dir: PathBuf,
+) -> Result<Vec<RepertoireFileInfo>, Error> {
+    tokio::task::spawn_blocking(move || repertoire::list_repertoire_files(&documents_dir))
+        .await
+        .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_audit_repertoire(
+    request: RepertoireAuditRequest,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<RepertoireAuditReport, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    repertoire::run_audit_repertoire(request, db_path, &state).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_generate_repertoire_sheet(
+    request: RepertoireSheetRequest,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<RepertoireSheetResult, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    repertoire::generate_repertoire_sheet_with_transport(
+        &state.coach,
+        &db_path,
+        &llm::HttpLlmTransport,
+        &request,
+    )
+    .await
 }

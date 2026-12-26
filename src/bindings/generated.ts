@@ -488,6 +488,166 @@ async getSoundServerPort() : Promise<Result<number, string>> {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async coachGetStatus() : Promise<Result<CoachStatus, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_get_status") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachPreviewSourceGames(dbPath: string, playerName: string, limit: number) : Promise<Result<CoachSourceSummary, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_preview_source_games", { dbPath, playerName, limit }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachRunBatchAnalysis(request: CoachBatchRequest, onProgress: TAURI_CHANNEL<CoachBatchProgress>) : Promise<Result<CoachBatchSummary, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_run_batch_analysis", { request, onProgress }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachCancelBatchAnalysis() : Promise<Result<boolean, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_cancel_batch_analysis") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachGetDiagnosticReport(filter: CoachDiagnosticFilter) : Promise<Result<CoachDiagnosticReport, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_get_diagnostic_report", { filter }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachListCriticalMoments(filter: CoachMomentsFilter) : Promise<Result<CriticalMomentItem[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_list_critical_moments", { filter }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachReclassifyMoments(playerName: string | null) : Promise<Result<number, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_reclassify_moments", { playerName }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachGetMomentConcepts(momentId: string, forceRecompute: boolean) : Promise<Result<MoveComparisonConcepts, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_get_moment_concepts", { momentId, forceRecompute }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachExtractPositionConcepts(input: ConceptExtractInput) : Promise<Result<MoveComparisonConcepts, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_extract_position_concepts", { input }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachGetLlmConfig() : Promise<Result<CoachLlmConfigView, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_get_llm_config") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachSaveLlmConfig(config: CoachLlmConfigInput) : Promise<Result<CoachLlmConfigView, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_save_llm_config", { config }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachTestLlmConnection() : Promise<Result<CoachLlmConnectionStatus, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_test_llm_connection") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachExplainMoment(request: CoachExplainMomentRequest) : Promise<Result<CoachExplanationResult, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_explain_moment", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachExplainPosition(request: CoachExplainPositionRequest) : Promise<Result<CoachExplanationResult, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_explain_position", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachSyncSrsDeck(request: SrsSyncRequest) : Promise<Result<SrsSyncResult, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_sync_srs_deck", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachGetSrsQueue(request: SrsQueueRequest) : Promise<Result<SrsQueueResponse, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_get_srs_queue", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachCheckSrsMove(request: SrsCheckMoveRequest) : Promise<Result<SrsMoveCheckResult, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_check_srs_move", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachSubmitSrsReview(request: SrsReviewRequest) : Promise<Result<SrsReviewResult, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_submit_srs_review", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachManageSrsCard(momentId: string, action: string) : Promise<Result<boolean, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_manage_srs_card", { momentId, action }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachFindSimilarPuzzles(request: SimilarPuzzlesRequest) : Promise<Result<SimilarPuzzleItem[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_find_similar_puzzles", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -516,13 +676,34 @@ progressEvent: "progress-event"
 
 /** user-defined types **/
 
+export type ActivityFacts = { undeveloped_minors: string[]; rooks_on_open_files: string[]; rooks_on_semi_open_files: string[]; rooks_on_seventh: string[]; center_control_count: number }
 export type AnalysisOptions = { fen: string; moves: string[]; annotateNovelties: boolean; referenceDb: string | null; reversed: boolean }
 export type BestMoves = { nodes: number; depth: number; score: Score; uciMoves: string[]; sanMoves: string[]; multipv: number; nps: number }
 export type BestMovesPayload = { bestLines: BestMoves[]; engine: string; tab: string; fen: string; moves: string[]; progress: number }
 export type ClockUpdateEvent = { gameId: string; whiteTime: bigint | null; blackTime: bigint | null }
+export type CoachBatchProgress = { completed_games: number; total_games: number; skipped_games: number; current_game_id: number | null; current_ply: number; total_plies: number; moments_found: number }
+export type CoachBatchRequest = { source_db: string; player_name: string; engine_path: string; engine_name: string; engine_options: EngineOption[]; go_mode: GoMode; max_games: number | null; force_reanalyze: boolean; multipv?: number | null }
+export type CoachBatchSummary = { analyzed_games: number; skipped_games: number; failed_games: number; moments_recorded: number; cancelled: boolean; elapsed_ms: bigint }
+export type CoachDiagnosticFilter = { player_name: string; source_db?: string | null; time_class?: string | null; player_color?: string | null; last_n_games?: number | null }
+export type CoachDiagnosticReport = { overview: OverviewStats; phase_breakdown: PhaseStat[]; move_bands: MoveBandStat[]; tag_patterns: TagPatternStat[]; tilt: TiltStats; time_management: TimeManagementStats; opening_leaks: OpeningLeakStat[]; endgame_breakdown: EndgameStat[]; priorities: TrainingPriority[] }
+export type CoachExplainMomentRequest = { moment_id: string; mode: string; hint_level?: number | null; force_regenerate?: boolean }
+export type CoachExplainPositionRequest = { concepts_input: ConceptExtractInput; mode: string; hint_level?: number | null }
+export type CoachExplanationResult = { mode: string; hint_level: number | null; explanation_md: string; provider_used: string; model_used: string; from_cache: boolean; used_fallback: boolean; repaired: boolean; grounding_warnings: string[]; highlight_squares: string[]; arrows: ConceptArrow[] }
+export type CoachLlmConfigInput = { provider: string; base_url: string; model: string; api_key?: string | null; language: string; timeout_sec: number }
+export type CoachLlmConfigView = { provider: string; base_url: string; model: string; language: string; timeout_sec: number; has_api_key: boolean; api_key_masked: string | null }
+export type CoachLlmConnectionStatus = { ok: boolean; provider: string; latency_ms: number; available_models: string[]; model_available: boolean; message: string }
+export type CoachMomentsFilter = { player_name: string; source_db?: string | null; tag?: string | null; phase?: string | null; severity?: string | null; opening_eco?: string | null; moment_ids?: string[] | null; sort_by?: string | null; limit: number; offset: number }
+export type CoachSourceGamePreview = { id: number; white: string; black: string; white_elo: number | null; black_elo: number | null; result: string; time_control: string | null; utc_timestamp: string | null; player_color: string; decoded_plies: number; has_clocks: boolean; has_evals: boolean }
+export type CoachSourceSummary = { db_path: string; player_name: string; total_player_games: number; preview_games: CoachSourceGamePreview[] }
+export type CoachStatus = { db_path: string; schema_version: string; analyzed_games_count: number; critical_moments_count: number }
+export type ConceptArrow = { from: string; to: string; color: string }
+export type ConceptDelta = { code: string; category: string; polarity: string; squares: string[]; fact: string }
+export type ConceptExtractInput = { fen_before: string; played_uci?: string | null; best_uci?: string | null; best_pv_uci?: string[]; eval_before_cp?: number | null; eval_after_cp?: number | null; win_chance_loss?: number | null; tactical_tags?: string[] }
+export type CriticalMomentItem = { id: string; source_db: string; source_game_id: number; player_name: string; ply: number; fen_before: string; played_uci: string; played_san: string; best_uci: string; best_san: string; best_pv_uci: string; eval_before_cp: number; eval_after_cp: number; win_chance_loss: number; severity: string; phase: string; clock_remaining_sec: number | null; move_time_sec: number | null; is_sacrifice: boolean; tactical_tags: string[]; concepts_json: string | null; explanation_md: string | null; opponent_name: string | null; player_color: string; played_at: string | null; opening_eco: string | null; opening_name: string | null; time_control: string | null; result: string }
 export type DatabaseInfo = { needs_conversion: boolean; title: string; description: string; player_count: number; event_count: number; game_count: number; storage_size: bigint; filename: string }
 export type DatabaseProgress = { id: string; progress: number }
 export type DrawReason = "stalemate" | "insufficientMaterial" | "threefoldRepetition" | "fiftyMoveRule" | "agreement"
+export type EndgameStat = { endgame_type: string; moments_count: number; blunders: number; avg_win_chance_loss: number; total_win_chance_loss: number; sample_moment_ids: string[] }
 export type EngineConfig = { name: string; options: UciOptionConfig[] }
 export type EngineLog = { type: "gui"; value: string } | { type: "engine"; value: string }
 export type EngineOption = { name: string; value: string }
@@ -541,23 +722,35 @@ export type GameSort = "id" | "date" | "whiteElo" | "blackElo" | "averageElo" | 
 export type GameState = { gameId: string; status: GameStatus; initialFen: string; moves: GameMove[]; currentFen: string; ply: number; turn: string; whiteTime: bigint | null; blackTime: bigint | null; whitePlayer: string; blackPlayer: string }
 export type GameStatus = "playing" | { finished: { result: GameResult } }
 export type GoMode = { t: "PlayersTime"; c: PlayersTime } | { t: "Depth"; c: number } | { t: "Time"; c: number } | { t: "Nodes"; c: number } | { t: "Infinite" }
+export type HintArrow = { from: string; to: string; color: string }
+export type KingSafetyFacts = { king_square: string; in_check: boolean; can_castle_kingside: boolean; can_castle_queenside: boolean; pawn_shield_count: number; open_files_near_king: string[]; ring_attackers_count: number }
+export type MaterialFacts = { white: SideMaterial; black: SideMaterial; balance_white: number; white_bishop_pair: boolean; black_bishop_pair: boolean }
 export type MoveAnalysis = { best: BestMoves[]; novelty: boolean; is_sacrifice: boolean }
+export type MoveBandStat = { band: string; moments_count: number; blunders: number; avg_win_chance_loss: number; total_win_chance_loss: number }
+export type MoveComparisonConcepts = { schema_version: number; side_to_move: string; phase: string; played_san: string | null; best_san: string | null; before: PositionFacts; after_played: PositionFacts | null; after_best: PositionFacts | null; pv_outcome: PvOutcomeFacts | null; deltas: ConceptDelta[]; socratic_hints: SocraticHint[] }
 export type NormalizedGame = { id: number; fen: string; event: string; site: string; date?: string | null; time?: string | null; round?: string | null; white: string; white_elo?: number | null; black: string; black_elo?: number | null; result: Outcome; ply_count?: number | null; moves: string; time_control?: string | null; other?: Partial<{ [key in string]: string }> | null }
 export type OpeningBookConfig = { path: string; maxPly?: bigint }
+export type OpeningLeakStat = { player_color: string; opening_eco: string; opening_name: string; games_count: number; wins: number; draws: number; losses: number; win_rate_pct: number; avg_accuracy: number; opening_phase_errors: number; opening_total_loss: number; sample_moment_ids: string[] }
 export type OutOpening = { name: string; fen: string }
 export type Outcome = "1-0" | "0-1" | "1/2-1/2" | "*"
+export type OverviewStats = { games_analyzed: number; wins: number; losses: number; draws: number; avg_accuracy: number; avg_acpl: number; blunders_per_game: number; mistakes_per_game: number; inaccuracies_per_game: number; total_critical_moments: number; clock_coverage_pct: number }
+export type PawnStructureFacts = { isolated_pawns: string[]; doubled_pawns: string[]; passed_pawns: string[] }
+export type PhaseStat = { phase: string; moments_count: number; blunders: number; mistakes: number; inaccuracies: number; missed_wins: number; avg_win_chance_loss: number; total_win_chance_loss: number; share_of_total_loss_pct: number }
+export type PieceVulnerability = { color: string; piece: string; square: string; status: string; attackers: string[]; defenders: string[] }
 export type Player = { name: string | null; elo: number | null }
 export type PlayerConfig = { type: "human"; name: string } | { type: "engine"; name: string; path: string; options?: EngineOption[]; go: GoMode | null }
 export type PlayerGameInfo = { site_stats_data: SiteStatsData[] }
 export type PlayerQuery = { options: QueryOptions<PlayerSort>; name?: string | null; range?: [number, number] | null }
 export type PlayerSort = "name" | "elo"
 export type PlayersTime = { white: number; black: number; winc: number; binc: number }
+export type PositionFacts = { fen: string; material: MaterialFacts; vulnerabilities: PieceVulnerability[]; tactical_motifs: TacticalMotif[]; king_safety: SideKingSafety; pawn_structure: SidePawnStructure; activity: SideActivity }
 export type PositionQueryJs = { fen: string; type_: string }
 export type PositionStats = { move: string; total: number; white: number; draw: number; black: number }
 export type ProgressEvent = { id: string; progress: number; finished: boolean }
 export type ProgressItem = { id: string; progress: number; finished: boolean }
 export type Puzzle = { id: number; fen: string; moves: string; rating: number; rating_deviation: number; popularity: number; nb_plays: number }
 export type PuzzleDatabaseInfo = { title: string; description: string; puzzleCount: number; storageSize: bigint; path: string }
+export type PvOutcomeFacts = { pv_san: string[]; material_delta_for_mover: number; ends_in_checkmate: boolean; captures: string[]; checks_count: number }
 export type QueryOptions<SortT> = { skipCount: boolean; page?: number | null; pageSize?: number | null; sort: SortT; direction: SortDirection }
 export type QueryResponse<T> = { data: T; count: number | null }
 export type Score = { value: ScoreValue; 
@@ -574,14 +767,37 @@ export type ScoreValue =
  * Mate coming up in this many moves. Negative value means the engine is getting mated.
  */
 { type: "mate"; value: number }
+export type SideActivity = { white: ActivityFacts; black: ActivityFacts }
+export type SideKingSafety = { white: KingSafetyFacts; black: KingSafetyFacts }
+export type SideMaterial = { pawns: number; knights: number; bishops: number; rooks: number; queens: number; total: number }
+export type SidePawnStructure = { white: PawnStructureFacts; black: PawnStructureFacts }
 export type Sides = "BlackWhite" | "WhiteBlack" | "Any"
+export type SimilarPuzzleItem = { id: number; fen: string; moves: string; rating: number; popularity: number; matched_themes: string[] }
+export type SimilarPuzzlesRequest = { puzzle_db_path: string; tags: string[]; target_rating?: number | null; rating_tolerance?: number | null; limit?: number | null }
 export type SiteStatsData = { site: string; player: string; data: StatsData[] }
+export type SocraticHint = { level: number; theme: string; prompt_seed: string; highlight_squares: string[]; arrows: HintArrow[] }
 export type SortDirection = "asc" | "desc"
+export type SrsCheckMoveRequest = { moment_id: string; candidate_uci: string; wrong_attempts?: number; hint_level_used?: number; solve_time_sec?: number | null }
+export type SrsDeckStats = { total_cards: number; due_now: number; new_cards: number; learning_cards: number; review_cards: number; reviewed_today: number; retention_rate_30d: number | null }
+export type SrsIntervalPreview = { again_hours: number; hard_hours: number; good_hours: number; easy_hours: number }
+export type SrsMoveCheckResult = { status: string; candidate_san: string | null; expected_best_san: string | null; opponent_reply_uci: string | null; next_player_uci: string | null; suggested_rating: string; feedback: string }
+export type SrsQueueCard = { moment_id: string; state: string; due_at: string | null; stability: number; difficulty: number; reps: number; lapses: number; last_review: string | null; source_db: string; source_game_id: number; player_name: string; player_color: string; opponent_name: string | null; played_at: string | null; opening_eco: string | null; opening_name: string | null; time_control: string | null; result: string; ply: number; fen_before: string; played_uci: string; played_san: string; best_uci: string; best_san: string; best_pv_uci: string; eval_before_cp: number; eval_after_cp: number; win_chance_loss: number; severity: string; phase: string; tactical_tags: string[]; context_move_san: string | null; intervals: SrsIntervalPreview }
+export type SrsQueueRequest = { player_name: string; source_db?: string | null; tag_filter?: string | null; phase_filter?: string | null; limit: number; include_new?: boolean }
+export type SrsQueueResponse = { stats: SrsDeckStats; cards: SrsQueueCard[] }
+export type SrsReviewRequest = { moment_id: string; rating: string; wrong_attempts?: number; hint_level_used?: number; solve_time_sec?: number | null }
+export type SrsReviewResult = { moment_id: string; state: string; due_at: string; stability: number; difficulty: number; reps: number; lapses: number; interval_days: number; stats: SrsDeckStats }
+export type SrsSyncRequest = { player_name: string; source_db?: string | null; severities?: string[]; min_win_chance_loss?: number | null; tag_filter?: string | null; phase_filter?: string | null; max_new_cards?: number | null }
+export type SrsSyncResult = { added_cards: number; already_enrolled: number; total_deck_size: number }
 export type StatsData = { date: string; is_player_white: boolean; player_elo: number; result: GameOutcome; time_control: string }
+export type TacticalMotif = { kind: "absolute_pin"; color: string; pinner_square: string; pinner_piece: string; pinned_square: string; pinned_piece: string; target_square: string } | { kind: "relative_pin"; color: string; pinner_square: string; pinner_piece: string; pinned_square: string; pinned_piece: string; target_square: string; target_piece: string } | { kind: "fork"; color: string; attacker_square: string; attacker_piece: string; target_squares: string[] } | { kind: "overloaded_defender"; color: string; defender_square: string; defender_piece: string; defended_squares: string[] }
+export type TagPatternStat = { tag: string; count: number; pct_of_moments: number; avg_win_chance_loss: number; total_win_chance_loss: number; sample_moment_ids: string[] }
+export type TiltStats = { cascade_error_count: number; cascade_rate_pct: number; eligible_error_count: number; after_loss_games: number; after_loss_avg_accuracy: number; after_loss_blunders_per_game: number; after_loss_win_rate_pct: number; baseline_games: number; baseline_avg_accuracy: number; baseline_blunders_per_game: number; baseline_win_rate_pct: number; accuracy_delta_after_loss: number | null }
 export type TimeControl = { initialTime: bigint; increment: bigint }
+export type TimeManagementStats = { moments_with_clock: number; time_trouble_moments: number; time_trouble_share_pct: number; time_trouble_avg_loss: number; impulsive_moments: number; impulsive_share_pct: number; impulsive_avg_loss: number; overthinking_moments: number; avg_move_time_on_errors_sec: number | null }
 export type Token = { type: "ParenOpen" } | { type: "ParenClose" } | { type: "Comment"; value: string } | { type: "San"; value: string } | { type: "Header"; value: { tag: string; value: string } } | { type: "Nag"; value: string } | { type: "Outcome"; value: string }
 export type TournamentQuery = { options: QueryOptions<TournamentSort>; name: string | null }
 export type TournamentSort = "name" | "games_count"
+export type TrainingPriority = { code: string; category: string; title: string; evidence: string; impact_score: number; sample_moment_ids: string[] }
 /**
  * Represents a UCI option definition.
  */
