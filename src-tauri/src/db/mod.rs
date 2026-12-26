@@ -1,4 +1,4 @@
-mod annotations;
+pub(crate) mod annotations;
 pub mod collection;
 mod legacy;
 mod legacy_encoding;
@@ -107,7 +107,7 @@ fn duckdb_pool_key(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn get_duckdb_pool(
+pub(crate) fn get_duckdb_pool(
     state: &AppState,
     path: &Path,
 ) -> Result<Arc<Pool<DuckdbConnectionManager>>, Error> {

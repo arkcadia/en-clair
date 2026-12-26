@@ -81,6 +81,23 @@ pub fn get_opening_from_setup(setup: Setup) -> Result<String, Error> {
         .ok_or_else(|| Error::NoOpeningFound)
 }
 
+pub(crate) fn get_opening_info_from_fens(fens: &[String]) -> Option<(Option<String>, String)> {
+    for fen_str in fens.iter().rev() {
+        let Ok(fen) = fen_str.parse::<Fen>() else {
+            continue;
+        };
+        let setup = fen.into_setup();
+        if let Some(opening) = OPENINGS.iter().find(|o| o.setup == setup) {
+            if opening._eco == "Extra" {
+                continue;
+            }
+            let eco = (opening._eco != "FRC").then(|| opening._eco.clone());
+            return Some((eco, opening.name.clone()));
+        }
+    }
+    None
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn search_opening_name(query: String) -> Result<Vec<OutOpening>, Error> {

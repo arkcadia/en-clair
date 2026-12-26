@@ -150,16 +150,16 @@ pub struct BestMoves {
     // u64 because a long search passes u32::MAX nodes. The TypeScript type
     // stays `number`, which holds the count exactly up to 2^53.
     #[specta(type = f64)]
-    nodes: u64,
-    depth: u32,
-    score: Score,
+    pub(crate) nodes: u64,
+    pub(crate) depth: u32,
+    pub(crate) score: Score,
     #[serde(rename = "uciMoves")]
-    uci_moves: Vec<String>,
+    pub(crate) uci_moves: Vec<String>,
     #[serde(rename = "sanMoves")]
-    san_moves: Vec<String>,
+    pub(crate) san_moves: Vec<String>,
     #[derivative(Default(value = "1"))]
-    multipv: u16,
-    nps: u32,
+    pub(crate) multipv: u16,
+    pub(crate) nps: u32,
 }
 
 #[derive(Serialize, Debug, Clone, Type, Event)]
@@ -186,7 +186,7 @@ fn invert_score(score: Score) -> Score {
     }
 }
 
-fn parse_uci_attrs(
+pub(crate) fn parse_uci_attrs(
     attrs: Vec<UciInfoAttribute>,
     fen: &Fen,
     moves: &[String],
@@ -713,7 +713,7 @@ fn qsearch(position: &Chess, mut alpha: i32, beta: i32) -> i32 {
     alpha
 }
 
-fn naive_eval(pos: &Chess) -> i32 {
+pub(crate) fn naive_eval(pos: &Chess) -> i32 {
     pos.legal_moves()
         .iter()
         .map(|mv| {

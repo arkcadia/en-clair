@@ -4,6 +4,7 @@
 )]
 
 mod chess;
+mod coach;
 mod db;
 mod engine;
 mod error;
@@ -87,6 +88,7 @@ pub struct AppState {
     auth: AuthState,
     game_manager: GameManager,
     progress_state: ProgressStore,
+    coach: coach::CoachState,
 }
 
 #[tauri::command]
@@ -186,7 +188,11 @@ fn main() {
             get_game_engine_logs,
             get_progress,
             clear_progress,
-            get_sound_server_port
+            get_sound_server_port,
+            coach::coach_get_status,
+            coach::coach_preview_source_games,
+            coach::coach_run_batch_analysis,
+            coach::coach_cancel_batch_analysis
         ))
         .events(tauri_specta::collect_events!(
             BestMovesPayload,
