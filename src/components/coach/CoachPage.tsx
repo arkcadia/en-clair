@@ -12,12 +12,14 @@ import {
 } from "@mantine/core";
 import { useDebouncedValue } from "@mantine/hooks";
 import {
+  IconBook,
   IconCards,
   IconChartBar,
   IconListDetails,
   IconRefresh,
   IconSchool,
   IconSettings,
+  IconSwords,
 } from "@tabler/icons-react";
 import { useAtomValue } from "jotai";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -38,6 +40,9 @@ import {
   DEFAULT_MOMENTS_FILTER,
   type MomentsFilterState,
 } from "./CoachMomentsList";
+import { CoachRepertoirePanel } from "./CoachRepertoirePanel";
+import { inferPlayerEloFromPreview } from "./coachRepertoireUtils";
+import { CoachSparringPanel } from "./CoachSparringPanel";
 import { CoachSrsPanel } from "./CoachSrsPanel";
 
 const STORAGE_PLAYER_KEY = "coach-active-player";
@@ -172,6 +177,19 @@ export default function CoachPage() {
       ? reportErr.message
       : String(reportErr)
     : null;
+
+  const { data: sourcePreview } = useSWR(
+    selectedDb && debouncedPlayer
+      ? ["coach-preview", selectedDb, debouncedPlayer]
+      : null,
+    async ([, dbPath, player]) =>
+      unwrap(await commands.coachPreviewSourceGames(dbPath, player, 10)),
+  );
+
+  const recentPlayerElo = useMemo(
+    () => inferPlayerEloFromPreview(sourcePreview?.preview_games ?? []),
+    [sourcePreview],
+  );
 
   const { data: srsSummary, mutate: mutateSrsSummary } = useSWR(
     debouncedPlayer
@@ -309,6 +327,12 @@ export default function CoachPage() {
             >
               Entraînement SRS
             </Tabs.Tab>
+            <Tabs.Tab value="repertoire" leftSection={<IconBook size={15} />}>
+              Répertoire
+            </Tabs.Tab>
+            <Tabs.Tab value="sparring" leftSection={<IconSwords size={15} />}>
+              Sparring
+            </Tabs.Tab>
             <Tabs.Tab value="settings" leftSection={<IconSettings size={15} />}>
               Réglages IA
             </Tabs.Tab>
@@ -348,6 +372,24 @@ export default function CoachPage() {
               onDeckChanged={() => {
                 void mutateSrsSummary();
               }}
+            />
+          </Tabs.Panel>
+
+          <Tabs.Panel value="repertoire">
+            <CoachRepertoirePanel
+              playerName={playerName}
+              databases={databases}
+              defaultSourceDb={diagnosticFilters.sourceDb ?? selectedDb}
+              playerElo={recentPlayerElo}
+              refreshNonce={refreshNonce}
+            />
+          </Tabs.Panel>
+
+          <Tabs.Panel value="sparring">
+            <CoachSparringPanel
+              playerName={playerName}
+              sourceDb={diagnosticFilters.sourceDb ?? selectedDb}
+              refreshNonce={refreshNonce}
             />
           </Tabs.Panel>
 

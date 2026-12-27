@@ -648,6 +648,78 @@ async coachFindSimilarPuzzles(request: SimilarPuzzlesRequest) : Promise<Result<S
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async coachListRepertoireFiles(documentsDir: string) : Promise<Result<RepertoireFileInfo[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_list_repertoire_files", { documentsDir }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachAuditRepertoire(request: RepertoireAuditRequest) : Promise<Result<RepertoireAuditReport, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_audit_repertoire", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachGenerateRepertoireSheet(request: RepertoireSheetRequest) : Promise<Result<RepertoireSheetResult, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_generate_repertoire_sheet", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachListSparringScenarios(request: SparringScenariosRequest) : Promise<Result<SparringScenariosResponse, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_list_sparring_scenarios", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachStartSparringSession(request: SparringStartRequest) : Promise<Result<SparringSessionSnapshot, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_start_sparring_session", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachSubmitSparringMove(request: SparringMoveRequest) : Promise<Result<SparringMoveResponse, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_submit_sparring_move", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachTakebackSparringMove(sessionId: string) : Promise<Result<SparringSessionSnapshot, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_takeback_sparring_move", { sessionId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachFinishSparringSession(request: SparringFinishRequest) : Promise<Result<SparringSessionSnapshot, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_finish_sparring_session", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachListSparringSessions(playerName: string, limit: number | null) : Promise<Result<SparringHistoryResponse, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_list_sparring_sessions", { playerName, limit }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -709,6 +781,7 @@ export type EngineLog = { type: "gui"; value: string } | { type: "engine"; value
 export type EngineOption = { name: string; value: string }
 export type EngineOptions = { fen: string; moves: string[]; extraOptions: EngineOption[] }
 export type Event = { name: string | null; games_count: number }
+export type ExplorerMoveOption = { uci: string; san: string; total_games: number; play_rate_pct: number; white_win_pct: number; draw_pct: number; black_win_pct: number }
 export type FileMetadata = { last_modified: number }
 export type GameConfig = { white: PlayerConfig; black: PlayerConfig; whiteTimeControl: TimeControl | null; blackTimeControl: TimeControl | null; initialFen: string | null; initialMoves?: string[]; openingBook: OpeningBookConfig | null }
 export type GameEndReason = "checkmate" | "timeout" | "resignation" | "abandonment"
@@ -753,6 +826,16 @@ export type PuzzleDatabaseInfo = { title: string; description: string; puzzleCou
 export type PvOutcomeFacts = { pv_san: string[]; material_delta_for_mover: number; ends_in_checkmate: boolean; captures: string[]; checks_count: number }
 export type QueryOptions<SortT> = { skipCount: boolean; page?: number | null; pageSize?: number | null; sort: SortT; direction: SortDirection }
 export type QueryResponse<T> = { data: T; count: number | null }
+export type RepertoireAuditReport = { summary: RepertoireAuditSummary; gaps: RepertoireGap[]; pruning_candidates: RepertoirePruningCandidate[] }
+export type RepertoireAuditRequest = { source_db: string; player_name: string; player_color: string; repertoire_path?: string | null; ratings?: number[]; speeds?: string[]; max_ply?: number | null; min_personal_games?: number | null; min_reach_pct?: number | null; max_recommended_ply?: number | null; max_explorer_requests?: number | null; use_explorer?: boolean | null }
+export type RepertoireAuditSummary = { player_color: string; repertoire_name: string | null; repertoire_nodes: number; player_games_scanned: number; covered_games_pct: number; gaps_count: number; pruning_candidates_count: number; explorer_requests_used: number; explorer_cache_hits: number; explorer_offline_fallback: boolean }
+export type RepertoireFileInfo = { path: string; name: string; tags: string[]; games_count: number; inferred_color: string | null }
+export type RepertoireGap = { id: string; gap_kind: string; fen: string; line_san: string; opening_eco: string | null; opening_name: string | null; trigger_move_uci: string; trigger_move_san: string; player_games: number; player_score_pct: number; explorer_play_rate_pct: number | null; estimated_reach_pct: number | null; opening_errors_count: number; recommended_moves: ExplorerMoveOption[]; priority_score: number }
+export type RepertoirePruningCandidate = { fen: string; line_san: string; depth_ply: number; reason: string; estimated_reach_pct: number | null; subtree_nodes_saved: number; player_games: number }
+export type RepertoireSheetRequest = { fen: string; player_color: string; line_san: string; opening_eco?: string | null; opening_name?: string | null; common_opponent_replies?: string[]; player_name?: string | null; force_regenerate?: boolean }
+export type RepertoireSheetResult = { sheet_key: string; fen: string; player_color: string; opening_eco: string | null; opening_name: string | null; line_san: string; sheet_md: string; provider_used: string; model_used: string; from_cache: boolean; used_fallback: boolean; repaired: boolean; grounding_warnings: string[]; facts: PositionFacts }
+export type SafetyNetConfig = { enabled: boolean; watched_biases?: string[]; alert_on_severe_blunder?: boolean }
+export type SafetyNetVerdict = { triggered: boolean; matched_biases: string[]; severity: string | null; warning_title: string | null; warning_message: string | null; focus_squares: string[]; estimated_win_chance_loss: number | null; used_referee: boolean }
 export type Score = { value: ScoreValue; 
 /**
  * The probability of each result (win, draw, loss).
@@ -777,6 +860,17 @@ export type SimilarPuzzlesRequest = { puzzle_db_path: string; tags: string[]; ta
 export type SiteStatsData = { site: string; player: string; data: StatsData[] }
 export type SocraticHint = { level: number; theme: string; prompt_seed: string; highlight_squares: string[]; arrows: HintArrow[] }
 export type SortDirection = "asc" | "desc"
+export type SparringFinishRequest = { session_id: string; action: string }
+export type SparringHistoryResponse = { stats: SparringHistoryStats; sessions: SparringSessionRecord[] }
+export type SparringHistoryStats = { total_sessions: number; wins: number; draws: number; losses: number; total_triggers: number; total_heeded: number; total_ignored: number; heeded_rate_pct: number }
+export type SparringMoveRequest = { session_id: string; candidate_uci: string; move_time_sec?: number | null; bypass_safety_net?: boolean }
+export type SparringMoveResponse = { status: string; player_move_san: string | null; opponent_move_uci: string | null; opponent_move_san: string | null; warning: SafetyNetVerdict | null; snapshot: SparringSessionSnapshot }
+export type SparringScenario = { id: string; category: string; title: string; objective: string; source_moment_id: string | null; start_fen: string; player_color: string; eval_start_cp: number; opening_eco: string | null; opening_name: string | null; target_tags: string[]; target_goal_plies: number }
+export type SparringScenariosRequest = { player_name: string; source_db?: string | null; category?: string | null; tag_filter?: string | null; limit?: number | null }
+export type SparringScenariosResponse = { scenarios: SparringScenario[]; recommended_watched_biases: string[] }
+export type SparringSessionRecord = { id: string; player_name: string; scenario_kind: string; scenario_title: string; source_moment_id: string | null; start_fen: string; player_color: string; opponent_engine_name: string; opponent_is_maia: boolean; referee_engine_name: string | null; watched_biases: string[]; moves_uci: string[]; moves_san: string[]; ply_count: number; safety_net_triggers: number; safety_net_heeded: number; safety_net_ignored: number; result: string; termination: string; started_at: string; finished_at: string }
+export type SparringSessionSnapshot = { session_id: string; player_name: string; scenario_kind: string; scenario_title: string; source_moment_id: string | null; start_fen: string; current_fen: string; player_color: string; opponent_engine_name: string; opponent_is_maia: boolean; opponent_maia_elo: number | null; referee_engine_name: string | null; watched_biases: string[]; moves_uci: string[]; moves_san: string[]; last_move_uci: string | null; ply_count: number; safety_net_triggers: number; safety_net_heeded: number; safety_net_ignored: number; pending_warning: SafetyNetVerdict | null; pending_candidate_uci: string | null; status: string; result: string | null; termination: string | null; started_at: string; finished_at: string | null }
+export type SparringStartRequest = { player_name: string; scenario_kind: string; scenario_title: string; source_moment_id?: string | null; start_fen: string; player_color: string; opponent_engine_path: string; opponent_engine_name: string; opponent_engine_options?: EngineOption[]; opponent_go_mode?: GoMode | null; referee_engine_path?: string | null; referee_engine_name?: string | null; referee_engine_options?: EngineOption[]; referee_go_mode?: GoMode | null; safety_net?: SafetyNetConfig }
 export type SrsCheckMoveRequest = { moment_id: string; candidate_uci: string; wrong_attempts?: number; hint_level_used?: number; solve_time_sec?: number | null }
 export type SrsDeckStats = { total_cards: number; due_now: number; new_cards: number; learning_cards: number; review_cards: number; reviewed_today: number; retention_rate_30d: number | null }
 export type SrsIntervalPreview = { again_hours: number; hard_hours: number; good_hours: number; easy_hours: number }

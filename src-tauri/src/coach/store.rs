@@ -24,6 +24,11 @@ use super::{
         DEFAULT_LLM_LANGUAGE, DEFAULT_LLM_MODEL, DEFAULT_LLM_PROVIDER, DEFAULT_LLM_TIMEOUT_SEC,
         DEFAULT_OLLAMA_BASE_URL, DEFAULT_OPENAI_BASE_URL,
     },
+    sparring::{
+        list_sparring_scenarios_from_conn, SparringHistoryResponse, SparringHistoryStats,
+        SparringManager, SparringScenariosRequest, SparringScenariosResponse,
+        SparringSessionRecord,
+    },
     srs::{
         evaluate_drill_attempt, preview_intervals, schedule_fsrs, SrsCardState,
         SrsCheckMoveRequest, SrsDeckStats, SrsIntervalPreview, SrsMoveCheckResult, SrsQueueCard,
@@ -65,6 +70,7 @@ pub struct CoachState {
     inner: Arc<Mutex<Option<CoachStore>>>,
     batch_active: Arc<AtomicBool>,
     batch_cancel: Arc<AtomicBool>,
+    sparring: SparringManager,
 }
 
 pub struct BatchRunGuard {
@@ -138,6 +144,10 @@ impl CoachState {
         } else {
             false
         }
+    }
+
+    pub fn sparring_manager(&self) -> SparringManager {
+        self.sparring.clone()
     }
 }
 
@@ -1816,6 +1826,184 @@ impl CoachStore {
         Ok(out)
     }
 
+    pub fn list_sparring_scenarios(
+        &self,
+        request: &SparringScenariosRequest,
+    ) -> Result<SparringScenariosResponse, Error> {
+        list_sparring_scenarios_from_conn(&self.conn, request)
+    }
+
+    pub fn save_sparring_session(&self, session: &SparringSessionRecord) -> Result<(), Error> {
+        let watched_json = serde_json::to_string(&session.watched_biases)
+            .unwrap_or_else(|_| "[]".to_string());
+        let moves_uci_json =
+            serde_json::to_string(&session.moves_uci).unwrap_or_else(|_| "[]".to_string());
+        let moves_san_json =
+            serde_json::to_string(&session.moves_san).unwrap_or_else(|_| "[]".to_string());
+
+        let started_db = chrono::DateTime::parse_from_rfc3339(&session.started_at)
+            .map(|dt| format_duckdb_utc(dt.with_timezone(&Utc)))
+            .unwrap_or_else(|_| format_duckdb_utc(Utc::now()));
+        let finished_db = chrono::DateTime::parse_from_rfc3339(&session.finished_at)
+            .map(|dt| format_duckdb_utc(dt.with_timezone(&Utc)))
+            .unwrap_or_else(|_| format_duckdb_utc(Utc::now()));
+
+        self.conn.execute(
+            "INSERT INTO sparring_sessions (
+                id, player_name, scenario_kind, scenario_title, source_moment_id,
+                start_fen, player_color, opponent_engine_name, opponent_is_maia,
+                referee_engine_name, watched_biases, moves_uci, moves_san,
+                ply_count, safety_net_triggers, safety_net_heeded, safety_net_ignored,
+                result, termination, started_at, finished_at
+             ) VALUES (
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, CAST(? AS TIMESTAMP), CAST(? AS TIMESTAMP)
+             )
+             ON CONFLICT (id) DO UPDATE SET
+                moves_uci = excluded.moves_uci,
+                moves_san = excluded.moves_san,
+                ply_count = excluded.ply_count,
+                safety_net_triggers = excluded.safety_net_triggers,
+                safety_net_heeded = excluded.safety_net_heeded,
+                safety_net_ignored = excluded.safety_net_ignored,
+                result = excluded.result,
+                termination = excluded.termination,
+                finished_at = excluded.finished_at",
+            params![
+                session.id,
+                session.player_name,
+                session.scenario_kind,
+                session.scenario_title,
+                session.source_moment_id,
+                session.start_fen,
+                session.player_color,
+                session.opponent_engine_name,
+                session.opponent_is_maia,
+                session.referee_engine_name,
+                watched_json,
+                moves_uci_json,
+                moves_san_json,
+                session.ply_count as i32,
+                session.safety_net_triggers as i32,
+                session.safety_net_heeded as i32,
+                session.safety_net_ignored as i32,
+                session.result,
+                session.termination,
+                started_db,
+                finished_db,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sparring_sessions(
+        &self,
+        player_name: &str,
+        limit: u32,
+    ) -> Result<SparringHistoryResponse, Error> {
+        let trimmed = player_name.trim();
+        if trimmed.is_empty() {
+            return Ok(SparringHistoryResponse {
+                stats: SparringHistoryStats::default(),
+                sessions: Vec::new(),
+            });
+        }
+
+        let stats = self.conn.query_row(
+            "SELECT
+                CAST(COUNT(*) AS INTEGER),
+                CAST(COALESCE(SUM(CASE WHEN result = 'win' THEN 1 ELSE 0 END), 0) AS INTEGER),
+                CAST(COALESCE(SUM(CASE WHEN result = 'draw' THEN 1 ELSE 0 END), 0) AS INTEGER),
+                CAST(COALESCE(SUM(CASE WHEN result = 'loss' THEN 1 ELSE 0 END), 0) AS INTEGER),
+                CAST(COALESCE(SUM(COALESCE(safety_net_triggers, 0)), 0) AS INTEGER),
+                CAST(COALESCE(SUM(COALESCE(safety_net_heeded, 0)), 0) AS INTEGER),
+                CAST(COALESCE(SUM(COALESCE(safety_net_ignored, 0)), 0) AS INTEGER)
+             FROM sparring_sessions
+             WHERE lower(player_name) = lower(?)",
+            params![trimmed],
+            |row| {
+                let total_sessions = row.get::<_, i32>(0)?.max(0) as u32;
+                let wins = row.get::<_, i32>(1)?.max(0) as u32;
+                let draws = row.get::<_, i32>(2)?.max(0) as u32;
+                let losses = row.get::<_, i32>(3)?.max(0) as u32;
+                let total_triggers = row.get::<_, i32>(4)?.max(0) as u32;
+                let total_heeded = row.get::<_, i32>(5)?.max(0) as u32;
+                let total_ignored = row.get::<_, i32>(6)?.max(0) as u32;
+                let heeded_rate_pct = if total_triggers > 0 {
+                    (total_heeded as f64 / total_triggers as f64) * 100.0
+                } else {
+                    0.0
+                };
+                Ok(SparringHistoryStats {
+                    total_sessions,
+                    wins,
+                    draws,
+                    losses,
+                    total_triggers,
+                    total_heeded,
+                    total_ignored,
+                    heeded_rate_pct,
+                })
+            },
+        )?;
+
+        let clamped_limit = limit.clamp(1, 200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                id, player_name, scenario_kind, scenario_title, source_moment_id,
+                start_fen, player_color, opponent_engine_name, opponent_is_maia,
+                referee_engine_name, watched_biases, moves_uci, moves_san,
+                ply_count, safety_net_triggers, safety_net_heeded, safety_net_ignored,
+                result, termination,
+                strftime(started_at, '%Y-%m-%dT%H:%M:%SZ'),
+                strftime(finished_at, '%Y-%m-%dT%H:%M:%SZ')
+             FROM sparring_sessions
+             WHERE lower(player_name) = lower(?)
+             ORDER BY started_at DESC NULLS LAST, finished_at DESC NULLS LAST
+             LIMIT ?",
+        )?;
+
+        let mut rows = stmt.query(params![trimmed, clamped_limit])?;
+        let mut sessions = Vec::new();
+
+        while let Some(row) = rows.next()? {
+            sessions.push(SparringSessionRecord {
+                id: row.get(0)?,
+                player_name: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                scenario_kind: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                scenario_title: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                source_moment_id: row.get(4)?,
+                start_fen: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                player_color: row
+                    .get::<_, Option<String>>(6)?
+                    .unwrap_or_else(|| "white".to_string()),
+                opponent_engine_name: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                opponent_is_maia: row.get::<_, Option<bool>>(8)?.unwrap_or(false),
+                referee_engine_name: row.get(9)?,
+                watched_biases: parse_tags_json(row.get(10)?),
+                moves_uci: parse_tags_json(row.get(11)?),
+                moves_san: parse_tags_json(row.get(12)?),
+                ply_count: row.get::<_, Option<i32>>(13)?.unwrap_or(0).max(0) as u32,
+                safety_net_triggers: row.get::<_, Option<i32>>(14)?.unwrap_or(0).max(0) as u32,
+                safety_net_heeded: row.get::<_, Option<i32>>(15)?.unwrap_or(0).max(0) as u32,
+                safety_net_ignored: row.get::<_, Option<i32>>(16)?.unwrap_or(0).max(0) as u32,
+                result: row
+                    .get::<_, Option<String>>(17)?
+                    .unwrap_or_else(|| "draw".to_string()),
+                termination: row
+                    .get::<_, Option<String>>(18)?
+                    .unwrap_or_else(|| "complete_drill".to_string()),
+                started_at: row.get::<_, Option<String>>(19)?.unwrap_or_default(),
+                finished_at: row.get::<_, Option<String>>(20)?.unwrap_or_default(),
+            });
+        }
+
+        Ok(SparringHistoryResponse { stats, sessions })
+    }
+
     #[allow(dead_code)]
     pub fn delete_analyzed_game(
         &self,
@@ -1881,6 +2069,7 @@ mod tests {
                 "critical_moments",
                 "explorer_cache",
                 "repertoire_sheets",
+                "sparring_sessions",
                 "srs_cards",
                 "srs_review_logs",
             ]

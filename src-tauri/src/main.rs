@@ -211,7 +211,13 @@ fn main() {
             coach::coach_find_similar_puzzles,
             coach::coach_list_repertoire_files,
             coach::coach_audit_repertoire,
-            coach::coach_generate_repertoire_sheet
+            coach::coach_generate_repertoire_sheet,
+            coach::coach_list_sparring_scenarios,
+            coach::coach_start_sparring_session,
+            coach::coach_submit_sparring_move,
+            coach::coach_takeback_sparring_move,
+            coach::coach_finish_sparring_session,
+            coach::coach_list_sparring_sessions
         ))
         .events(tauri_specta::collect_events!(
             BestMovesPayload,

@@ -97,3 +97,27 @@ CREATE TABLE IF NOT EXISTS repertoire_sheets (
     model_used VARCHAR NOT NULL,
     generated_at TIMESTAMP NOT NULL DEFAULT current_timestamp
 );
+
+CREATE TABLE IF NOT EXISTS sparring_sessions (
+    id VARCHAR PRIMARY KEY,
+    player_name VARCHAR,
+    scenario_kind VARCHAR,
+    scenario_title VARCHAR,
+    source_moment_id VARCHAR,
+    start_fen VARCHAR,
+    player_color VARCHAR,
+    opponent_engine_name VARCHAR,
+    opponent_is_maia BOOLEAN,
+    referee_engine_name VARCHAR,
+    watched_biases VARCHAR,
+    moves_uci VARCHAR,
+    moves_san VARCHAR,
+    ply_count INTEGER,
+    safety_net_triggers INTEGER,
+    safety_net_heeded INTEGER,
+    safety_net_ignored INTEGER,
+    result VARCHAR,
+    termination VARCHAR,
+    started_at TIMESTAMP,
+    finished_at TIMESTAMP
+);

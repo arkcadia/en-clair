@@ -6,6 +6,7 @@ pub mod llm;
 pub mod metrics;
 pub mod reader;
 pub mod repertoire;
+pub mod sparring;
 pub mod srs;
 pub mod store;
 
@@ -39,6 +40,16 @@ pub use repertoire::{
 pub use repertoire::{
     ExplorerMoveOption, ExplorerPositionStats, RepertoireAuditSummary, RepertoireGap,
     RepertoirePruningCandidate,
+};
+pub use sparring::{
+    SparringFinishRequest, SparringHistoryResponse, SparringMoveRequest, SparringMoveResponse,
+    SparringScenariosRequest, SparringScenariosResponse, SparringSessionSnapshot,
+    SparringStartRequest,
+};
+#[allow(unused_imports)]
+pub use sparring::{
+    MaiaProfile, SafetyNetConfig, SafetyNetVerdict, SparringHistoryStats, SparringScenario,
+    SparringSessionRecord,
 };
 pub use srs::{
     SimilarPuzzleItem, SimilarPuzzlesRequest, SrsCheckMoveRequest, SrsMoveCheckResult,
@@ -569,4 +580,90 @@ pub async fn coach_generate_repertoire_sheet(
         &request,
     )
     .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_list_sparring_scenarios(
+    request: SparringScenariosRequest,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<SparringScenariosResponse, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| store.list_sparring_scenarios(&request))
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_start_sparring_session(
+    request: SparringStartRequest,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<SparringSessionSnapshot, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let manager = state.coach.sparring_manager();
+    manager.start_session(request, &state.coach, &db_path).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_submit_sparring_move(
+    request: SparringMoveRequest,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<SparringMoveResponse, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let manager = state.coach.sparring_manager();
+    manager.submit_move(request, &state.coach, &db_path).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_takeback_sparring_move(
+    session_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<SparringSessionSnapshot, Error> {
+    let manager = state.coach.sparring_manager();
+    manager.takeback_move(&session_id).await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_finish_sparring_session(
+    request: SparringFinishRequest,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<SparringSessionSnapshot, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let manager = state.coach.sparring_manager();
+    manager
+        .finish_session(request, &state.coach, &db_path)
+        .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_list_sparring_sessions(
+    player_name: String,
+    limit: Option<u32>,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<SparringHistoryResponse, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+    let max_rows = limit.unwrap_or(20);
+
+    tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| {
+            store.list_sparring_sessions(&player_name, max_rows)
+        })
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
 }
