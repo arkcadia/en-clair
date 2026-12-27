@@ -1083,8 +1083,19 @@ pub fn classify_review_move(ctx: &MoveClassificationContext<'_>) -> &'static str
         return "book";
     }
 
-    // 2. Brilliant (accurate material sacrifice in non-trivially-winning, non-lost position)
-    if ctx.ep_loss <= 0.02 && ctx.is_sacrifice && ctx.ep_before < 0.85 && ctx.ep_after >= 0.45 {
+    // 2. Brilliant (accurate, critical material sacrifice — must be the best move,
+    //    not already trivially crushing, not losing, and meaningfully better than PV2 when known)
+    let brilliant_is_critical = ctx
+        .ep_second_best
+        .is_none_or(|ep2| (ctx.ep_before - ep2) >= 0.08);
+    if played_matches_best
+        && ctx.ep_loss <= 0.015
+        && ctx.is_sacrifice
+        && ctx.eval_before_cp < 350
+        && ctx.ep_before < 0.82
+        && ctx.ep_after >= 0.45
+        && brilliant_is_critical
+    {
         return "brilliant";
     }
 
@@ -4126,6 +4137,54 @@ mod tests {
                 ep_after: 0.63,
                 ep_loss: 0.0,
                 ep_second_best: Some(0.52),
+                after_opp_ep_gap: None,
+                prev_ply_ep_loss: 0.0,
+                prev_move_was_capture: false,
+                prev_move_dest: None,
+                in_book_prefix: false,
+                is_sacrifice: sac,
+            }),
+            "brilliant"
+        );
+
+        // Non-critical sacrifice (PV2 almost equally good) or non-best sacrifice must NOT be "brilliant"
+        assert_ne!(
+            classify_review_move(&MoveClassificationContext {
+                pos_before: &pb,
+                pos_after: &pa,
+                castling_mode: mode,
+                played_move: mv,
+                played_uci: "d3h7",
+                best_uci: "d3h7",
+                best_pv_uci: &["d3h7".to_string(), "g8h7".to_string()],
+                eval_before_cp: 150,
+                ep_before: 0.63,
+                ep_after: 0.63,
+                ep_loss: 0.0,
+                ep_second_best: Some(0.61), // PV2 equally good -> not brilliant
+                after_opp_ep_gap: None,
+                prev_ply_ep_loss: 0.0,
+                prev_move_was_capture: false,
+                prev_move_dest: None,
+                in_book_prefix: false,
+                is_sacrifice: sac,
+            }),
+            "brilliant"
+        );
+        assert_ne!(
+            classify_review_move(&MoveClassificationContext {
+                pos_before: &pb,
+                pos_after: &pa,
+                castling_mode: mode,
+                played_move: mv,
+                played_uci: "d3h7",
+                best_uci: "c1d2", // played move is not the engine's best move -> not brilliant
+                best_pv_uci: &["c1d2".to_string()],
+                eval_before_cp: 150,
+                ep_before: 0.63,
+                ep_after: 0.62,
+                ep_loss: 0.01,
+                ep_second_best: Some(0.50),
                 after_opp_ep_gap: None,
                 prev_ply_ep_loss: 0.0,
                 prev_move_was_capture: false,

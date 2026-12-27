@@ -1266,20 +1266,42 @@ export function CoachReviewWalkthrough({
                 </Group>
 
                 {evalBadgeText && (
-                  <Badge
-                    size="sm"
-                    variant="light"
-                    color={
+                  <Tooltip
+                    label={
                       activePly.eval_after_white_cp > 40
-                        ? "teal"
+                        ? `Avantage Blancs (${evalBadgeText})`
                         : activePly.eval_after_white_cp < -40
-                          ? "red"
-                          : "gray"
+                          ? `Avantage Noirs (${evalBadgeText})`
+                          : `Position équilibrée (${evalBadgeText})`
                     }
-                    ff="monospace"
+                    withArrow
                   >
-                    {evalBadgeText}
-                  </Badge>
+                    <Badge
+                      size="sm"
+                      variant="filled"
+                      ff="monospace"
+                      style={
+                        activePly.eval_after_white_cp > 40
+                          ? {
+                              backgroundColor: "#f1f3f5",
+                              color: "#1a1b1e",
+                              border: "1px solid rgba(134, 142, 150, 0.45)",
+                            }
+                          : activePly.eval_after_white_cp < -40
+                            ? {
+                                backgroundColor: "#25262b",
+                                color: "#f8f9fa",
+                                border: "1px solid rgba(134, 142, 150, 0.45)",
+                              }
+                            : {
+                                backgroundColor: "var(--mantine-color-gray-6)",
+                                color: "#ffffff",
+                              }
+                      }
+                    >
+                      {evalBadgeText}
+                    </Badge>
+                  </Tooltip>
                 )}
               </Group>
 

@@ -39,7 +39,7 @@ import {
 import { Channel } from "@tauri-apps/api/core";
 import { isNormal, makeSquare, makeUci, type Move } from "chessops";
 import { parseSan } from "chessops/san";
-import { type Atom, atom, useAtomValue, useSetAtom } from "jotai";
+import { type Atom, atom, useAtom, useAtomValue, useSetAtom } from "jotai";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
 import {
@@ -50,7 +50,6 @@ import {
   commands,
   type EngineOption,
   type GameReviewProgress,
-  type GameReviewReport,
   type MoveComparisonConcepts,
   type PieceVulnerability,
   type TacticalMotif,
@@ -76,8 +75,12 @@ import {
 import { CoachMarkdown } from "./CoachMarkdown";
 import { CoachReviewReportCard } from "./CoachReviewReportCard";
 import {
+  coachAutoImportedSigAtom,
   coachBoardOverrideAtom,
+  coachPanelViewByTabAtom,
   coachReviewOverlayShapesAtom,
+  coachReviewReportsAtom,
+  coachReviewScreenAtom,
   makeNativeAnalysisKey,
   nativeAnalysisReportsAtom,
   resolvePrecomputedReviewSource,
@@ -413,7 +416,7 @@ export function CoachBoardPanel() {
   // Strict Socratic anti-spoiler: tabs opened from /coach in Socratic mode MUST default to "position".
   const defaultTopView: CoachPanelView =
     linkedMoment?.preferredMode === "socratic_hint" ? "position" : "review";
-  const [viewByTab, setViewByTab] = useState<Record<string, CoachPanelView>>({});
+  const [viewByTab, setViewByTab] = useAtom(coachPanelViewByTabAtom);
   const activeView: CoachPanelView = viewByTab[tabKey] ?? defaultTopView;
 
   const clearCoachBoardVisuals = useCallback(
@@ -466,7 +469,7 @@ export function CoachBoardPanel() {
     () => resolvePrecomputedReviewSource(root, movesUci, nativeAnalysisReports[nativeAnalysisKey]),
     [root, movesUci, nativeAnalysisReports, nativeAnalysisKey],
   );
-  const autoImportedSigRef = useRef<Record<string, string>>({});
+  const [autoImportedSigByKey, setAutoImportedSigByKey] = useAtom(coachAutoImportedSigAtom);
 
   const firstVariationIdx = position.findIndex((idx) => idx !== 0);
   const isInVariation = firstVariationIdx !== -1;
@@ -506,8 +509,8 @@ export function CoachBoardPanel() {
     return null;
   }, [linkedMoment, headers.white, headers.black, sessions]);
 
-  const [reportsByKey, setReportsByKey] = useState<Record<string, GameReviewReport>>({});
-  const [reviewScreenByKey, setReviewScreenByKey] = useState<Record<string, ReviewScreen>>({});
+  const [reportsByKey, setReportsByKey] = useAtom(coachReviewReportsAtom);
+  const [reviewScreenByKey, setReviewScreenByKey] = useAtom(coachReviewScreenAtom);
   const [reviewRunningState, setReviewRunningState] = useState<{
     key: string;
     cancelling: boolean;
@@ -540,14 +543,14 @@ export function CoachBoardPanel() {
     if (movesUci.length === 0 || !precomputedReviewSource) return;
     if (reviewRunningState !== null) return;
 
-    const alreadyImportedSig = autoImportedSigRef.current[reviewGameKey];
+    const alreadyImportedSig = autoImportedSigByKey[reviewGameKey];
     if (alreadyImportedSig === precomputedReviewSource.signature) return;
     if (activeReport !== null && precomputedReviewSource.source !== "native_report") {
       return;
     }
 
-    autoImportedSigRef.current[reviewGameKey] = precomputedReviewSource.signature;
     const capturedKey = reviewGameKey;
+    const capturedSig = precomputedReviewSource.signature;
     const reqId = reviewReqIdRef.current + 1;
     reviewReqIdRef.current = reqId;
     const channel = new Channel<GameReviewProgress>();
@@ -577,6 +580,10 @@ export function CoachBoardPanel() {
       .then((res) => {
         if (cancelled || reviewReqIdRef.current !== reqId) return;
         const report = unwrap(res);
+        setAutoImportedSigByKey((prev) => ({
+          ...prev,
+          [capturedKey]: capturedSig,
+        }));
         setReportsByKey((prev) => ({
           ...prev,
           [capturedKey]: report,
@@ -592,6 +599,9 @@ export function CoachBoardPanel() {
   }, [
     activeView,
     activeReport,
+    autoImportedSigByKey,
+    setAutoImportedSigByKey,
+    setReportsByKey,
     reviewGameKey,
     reviewRunningState,
     precomputedReviewSource,

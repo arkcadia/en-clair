@@ -2,7 +2,12 @@ import type { DrawShape } from "@lichess-org/chessground/draw";
 import type { Key } from "@lichess-org/chessground/types";
 import { makeUci } from "chessops";
 import { atom, getDefaultStore } from "jotai";
-import type { MoveAnalysis, PrecomputedLine, PrecomputedPositionEval } from "@/bindings";
+import type {
+    GameReviewReport,
+    MoveAnalysis,
+    PrecomputedLine,
+    PrecomputedPositionEval,
+} from "@/bindings";
 import type { TreeNode } from "@/utils/treeReducer";
 
 export interface CoachBoardOverride {
@@ -43,6 +48,15 @@ export const coachReviewOverlayShapesAtom = atom<Record<string, DrawShape[]>>({}
  * MultiPV=2 evaluation instantaneously without re-running Stockfish.
  */
 export const nativeAnalysisReportsAtom = atom<Record<string, CachedNativeAnalysis>>({});
+
+/**
+ * Persistent in-memory Coach Game Review state across panel unmounts (e.g., switching
+ * between Analysis / Coach tabs or navigating to another route and coming back).
+ */
+export const coachReviewReportsAtom = atom<Record<string, GameReviewReport>>({});
+export const coachReviewScreenAtom = atom<Record<string, "report" | "walkthrough">>({});
+export const coachPanelViewByTabAtom = atom<Record<string, "review" | "position">>({});
+export const coachAutoImportedSigAtom = atom<Record<string, string>>({});
 
 function normalizeMoveForKey(uci: string): string {
     return uci.trim().toLowerCase();
