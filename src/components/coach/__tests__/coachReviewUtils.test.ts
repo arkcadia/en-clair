@@ -162,6 +162,32 @@ describe("coachReviewUtils eval graph data", () => {
         // Preserves raw centipawn eval for tooltip display
         expect(points[4].evalWhiteCp).toBe(5000);
     });
+
+    test("maps forced mate_after_white directly to 1.0 (White) and 0.0 (Black)", () => {
+        const points = buildEvalGraphData([
+            {
+                ply: 1,
+                eval_after_white_cp: 1000,
+                mate_after_white: 3,
+                expected_points_white: 0.96,
+                classification: "best",
+                is_key_move: false,
+            },
+            {
+                ply: 2,
+                eval_after_white_cp: -1000,
+                mate_after_white: -2,
+                expected_points_white: 0.04,
+                classification: "blunder",
+                is_key_move: true,
+            },
+        ]);
+
+        expect(points[0].expectedPointsWhite).toBe(1);
+        expect(points[0].yPct).toBe(0);
+        expect(points[1].expectedPointsWhite).toBe(0);
+        expect(points[1].yPct).toBe(100);
+    });
 });
 
 describe("coachReviewUtils board overlay shapes", () => {

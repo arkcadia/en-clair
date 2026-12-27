@@ -51,6 +51,7 @@ export interface ReviewBubbleToken {
 export interface ReviewEvalGraphInput {
     ply: number;
     eval_after_white_cp: number;
+    mate_after_white?: number | null;
     expected_points_white?: number | null;
     classification: string;
     is_key_move: boolean;
@@ -281,6 +282,14 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 function resolveExpectedPointsWhite(ply: ReviewEvalGraphInput): number {
+    if (
+        ply.mate_after_white !== null &&
+        ply.mate_after_white !== undefined &&
+        Number.isFinite(ply.mate_after_white) &&
+        ply.mate_after_white !== 0
+    ) {
+        return ply.mate_after_white > 0 ? 1 : 0;
+    }
     if (
         ply.expected_points_white !== null &&
         ply.expected_points_white !== undefined &&

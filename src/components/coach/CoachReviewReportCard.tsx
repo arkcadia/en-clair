@@ -431,6 +431,24 @@ export function CoachReviewReportCard({
     };
   }, [graphPoints]);
 
+  const phaseTransitions = useMemo(() => {
+    if (!report || graphPoints.length === 0) return [];
+    const markers: Array<{ label: string; x: number }> = [];
+    let sawMiddlegame = false;
+    let sawEndgame = false;
+    for (let i = 0; i < report.plies.length && i < graphPoints.length; i++) {
+      const phase = report.plies[i].phase.trim().toLowerCase();
+      if (!sawMiddlegame && phase === "middlegame" && i > 0) {
+        sawMiddlegame = true;
+        markers.push({ label: "Milieu", x: graphPoints[i].x });
+      } else if (!sawEndgame && phase === "endgame" && i > 0) {
+        sawEndgame = true;
+        markers.push({ label: "Finale", x: graphPoints[i].x });
+      }
+    }
+    return markers;
+  }, [report, graphPoints]);
+
   const firstPlyByClassification = useMemo(() => {
     const map = new Map<string, number>();
     if (!report) return map;
@@ -774,6 +792,33 @@ export function CoachReviewReportCard({
                         strokeWidth={1}
                         strokeDasharray="4 3"
                       />
+
+                      {/* Phase transition dividers (Middlegame / Endgame) */}
+                      {phaseTransitions.map((marker) => (
+                        <g key={marker.label} pointerEvents="none">
+                          <line
+                            x1={marker.x}
+                            y1={0}
+                            x2={marker.x}
+                            y2={SVG_HEIGHT}
+                            stroke="rgba(134, 142, 150, 0.55)"
+                            strokeWidth={1}
+                            strokeDasharray="3 3"
+                          />
+                          <text
+                            x={Math.min(SVG_WIDTH - 36, marker.x + 4)}
+                            y={12}
+                            fill="rgba(222, 226, 230, 0.9)"
+                            fontSize={8.5}
+                            fontWeight={600}
+                            stroke="rgba(26, 27, 30, 0.85)"
+                            strokeWidth={2.2}
+                            paintOrder="stroke"
+                          >
+                            {marker.label}
+                          </text>
+                        </g>
+                      ))}
 
                       {/* Crisp advantage curve */}
                       <polyline

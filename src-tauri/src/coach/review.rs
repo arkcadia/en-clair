@@ -1,8 +1,9 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,10 @@ const QSEARCH_INF: i32 = 100_000;
 const DEFAULT_CALIBRATED_ELO: i32 = 1500;
 const MIN_CALIBRATED_ELO: i32 = 600;
 const MAX_CALIBRATED_ELO: i32 = 2600;
+const READY_TIMEOUT: Duration = Duration::from_secs(10);
+const MAIN_EVAL_TIMEOUT: Duration = Duration::from_secs(20);
+const THREAT_EVAL_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------
 // Public specta-safe types (ZERO u64/i64/usize fields to avoid BigInt issues)
@@ -195,6 +200,25 @@ pub struct GameReviewReport {
     pub plies: Vec<GameReviewPly>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Type)]
+pub struct PrecomputedLine {
+    pub depth: u32,
+    #[serde(default)]
+    #[specta(optional)]
+    pub score_cp: Option<i32>,
+    #[serde(default)]
+    #[specta(optional)]
+    pub score_mate: Option<i32>,
+    #[serde(default)]
+    pub uci_moves: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Type)]
+pub struct PrecomputedPositionEval {
+    #[serde(default)]
+    pub lines: Vec<PrecomputedLine>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct GameReviewRequest {
     pub start_fen: String,
@@ -227,6 +251,9 @@ pub struct GameReviewRequest {
     pub enable_null_move_threat: Option<bool>,
     #[serde(default)]
     pub force_recompute: bool,
+    #[serde(default)]
+    #[specta(optional)]
+    pub precomputed_evals: Option<Vec<PrecomputedPositionEval>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -1148,7 +1175,9 @@ pub trait ReviewEvaluator: Send {
 
     fn evaluate(
         &mut self,
-        fen: &str,
+        position_fen: &str,
+        start_fen: &str,
+        moves: &[String],
         pos: &Chess,
         multipv: u16,
         go_mode: &GoMode,
@@ -1318,6 +1347,8 @@ impl UciReviewEvaluator {
         }
 
         self.base.send("isready").await?;
+        let deadline = tokio::time::sleep(READY_TIMEOUT);
+        tokio::pin!(deadline);
         loop {
             tokio::select! {
                 biased;
@@ -1325,16 +1356,43 @@ impl UciReviewEvaluator {
                     let _ = self.base.stop().await;
                     return Err(Error::AnalysisCancelled);
                 }
+                _ = &mut deadline => {
+                    let _ = self.base.stop().await;
+                    return Err(Error::EngineDisconnected);
+                }
                 line_res = self.reader.next_line() => {
                     let Some(line) = line_res? else {
                         return Err(Error::EngineDisconnected);
                     };
-                    if line.starts_with("readyok") {
+                    if line.trim_start().starts_with("readyok") {
                         return Ok(());
                     }
                 }
             }
         }
+    }
+}
+
+fn is_bestmove_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed == "bestmove" || trimmed.starts_with("bestmove ")
+}
+
+fn draw_fallback_evaluation() -> EvaluatedPosition {
+    EvaluatedPosition {
+        best_lines: vec![BestMoves {
+            depth: 0,
+            score: Score {
+                value: ScoreValue::Cp(0),
+                wdl: None,
+                lower_bound: None,
+                upper_bound: None,
+            },
+            uci_moves: Vec::new(),
+            san_moves: Vec::new(),
+            multipv: 1,
+            ..BestMoves::default()
+        }],
     }
 }
 
@@ -1349,7 +1407,9 @@ impl ReviewEvaluator for UciReviewEvaluator {
 
     async fn evaluate(
         &mut self,
-        fen: &str,
+        position_fen: &str,
+        start_fen: &str,
+        moves: &[String],
         pos: &Chess,
         multipv: u16,
         go_mode: &GoMode,
@@ -1360,8 +1420,9 @@ impl ReviewEvaluator for UciReviewEvaluator {
             return Ok(terminal_evaluation(pos));
         }
 
-        let is_960 = fen
+        let is_960 = start_fen
             .parse::<Fen>()
+            .or_else(|_| position_fen.parse::<Fen>())
             .ok()
             .map(|f| CastlingMode::detect(f.as_setup()).is_chess960())
             .unwrap_or(false);
@@ -1392,12 +1453,24 @@ impl ReviewEvaluator for UciReviewEvaluator {
             return Err(Error::AnalysisCancelled);
         }
 
-        self.base.set_position(fen, &[]).await?;
+        // Send full game move history (start_fen + moves) so Stockfish accurately
+        // detects 3-fold repetitions, perpetual checks, and 50-move rule draws.
+        self.base.set_position(start_fen, moves).await?;
         self.base.go(go_mode).await?;
+
+        let eval_timeout = match go_mode {
+            GoMode::Depth(d) if *d <= NULL_MOVE_PROBE_DEPTH => THREAT_EVAL_TIMEOUT,
+            GoMode::Time(ms) => Duration::from_millis((*ms as u64).saturating_add(5_000)),
+            _ => MAIN_EVAL_TIMEOUT,
+        };
+        let eval_deadline = tokio::time::sleep(eval_timeout);
+        tokio::pin!(eval_deadline);
 
         let mut best_raw: Vec<RawUciLine> = Vec::new();
         let mut pending: Vec<RawUciLine> = Vec::new();
+        let mut latest_by_mpv: BTreeMap<u16, RawUciLine> = BTreeMap::new();
         let mut last_depth = 0u32;
+        let mut timed_out = false;
 
         loop {
             tokio::select! {
@@ -1406,59 +1479,203 @@ impl ReviewEvaluator for UciReviewEvaluator {
                     let _ = self.base.stop().await;
                     return Err(Error::AnalysisCancelled);
                 }
+                _ = &mut eval_deadline => {
+                    timed_out = true;
+                    let _ = self.base.stop().await;
+                    break;
+                }
                 line_res = self.reader.next_line() => {
                     let Some(line) = line_res? else {
                         return Err(Error::EngineDisconnected);
                     };
-                    match parse_one(&line) {
-                        UciMessage::Info(attrs) => {
-                            if let Some(raw) = extract_raw_uci_line(attrs) {
-                                let cur_multipv = raw.multipv;
-                                let cur_depth = raw.depth;
-                                if cur_multipv as usize == pending.len() + 1 {
-                                    pending.push(raw);
-                                    if cur_multipv == real_multipv {
-                                        if pending.iter().all(|x| x.depth == cur_depth)
-                                            && cur_depth >= last_depth
-                                        {
-                                            best_raw = pending.clone();
-                                            last_depth = cur_depth;
-                                        }
-                                        pending.clear();
-                                    }
-                                } else if cur_multipv == 1 {
-                                    pending.clear();
-                                    pending.push(raw);
-                                    if real_multipv == 1 && cur_depth >= last_depth {
+                    if is_bestmove_line(&line) {
+                        if best_raw.is_empty() && !pending.is_empty() {
+                            best_raw = pending;
+                        }
+                        break;
+                    }
+                    if let UciMessage::Info(attrs) = parse_one(&line) {
+                        if let Some(raw) = extract_raw_uci_line(attrs) {
+                            let cur_multipv = raw.multipv;
+                            let cur_depth = raw.depth;
+                            latest_by_mpv.insert(cur_multipv, raw.clone());
+                            if cur_multipv as usize == pending.len() + 1 {
+                                pending.push(raw);
+                                if cur_multipv == real_multipv {
+                                    if pending.iter().all(|x| x.depth == cur_depth)
+                                        && cur_depth >= last_depth
+                                    {
                                         best_raw = pending.clone();
                                         last_depth = cur_depth;
-                                        pending.clear();
                                     }
+                                    pending.clear();
+                                }
+                            } else if cur_multipv == 1 {
+                                pending.clear();
+                                pending.push(raw);
+                                if real_multipv == 1 && cur_depth >= last_depth {
+                                    best_raw = pending.clone();
+                                    last_depth = cur_depth;
+                                    pending.clear();
                                 }
                             }
                         }
-                        UciMessage::BestMove { .. } => {
-                            if best_raw.is_empty() && !pending.is_empty() {
-                                best_raw = pending;
-                            }
-                            break;
-                        }
-                        _ => {}
                     }
                 }
             }
         }
 
-        let best_lines = best_raw
+        // If a single position hit its safety timeout, drain until `bestmove` arrives
+        // so the engine stays synchronized for the remaining positions in the game.
+        if timed_out {
+            let drain_deadline = tokio::time::sleep(STOP_DRAIN_TIMEOUT);
+            tokio::pin!(drain_deadline);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => {
+                        return Err(Error::AnalysisCancelled);
+                    }
+                    _ = &mut drain_deadline => {
+                        break;
+                    }
+                    line_res = self.reader.next_line() => {
+                        let Some(line) = line_res? else {
+                            return Err(Error::EngineDisconnected);
+                        };
+                        if is_bestmove_line(&line) {
+                            break;
+                        }
+                        if let UciMessage::Info(attrs) = parse_one(&line) {
+                            if let Some(raw) = extract_raw_uci_line(attrs) {
+                                latest_by_mpv.insert(raw.multipv, raw);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if best_raw.is_empty() && !latest_by_mpv.is_empty() {
+            best_raw = latest_by_mpv
+                .into_values()
+                .take(real_multipv as usize)
+                .collect();
+        }
+
+        let best_lines: Vec<BestMoves> = best_raw
             .into_iter()
             .filter_map(|raw| finalize_raw_uci_line(raw, pos))
             .collect();
+
+        if best_lines.is_empty() {
+            return Ok(draw_fallback_evaluation());
+        }
 
         Ok(EvaluatedPosition { best_lines })
     }
 
     async fn shutdown(&mut self) -> Result<(), Error> {
         self.base.terminate().await;
+        Ok(())
+    }
+}
+
+/// Zero-subprocess evaluator backed by precomputed evaluations (e.g. from en-croissant's
+/// native Analysis Report or already-evaluated TreeNodes).
+struct PrecomputedReviewEvaluator<'a> {
+    evals: &'a [PrecomputedPositionEval],
+}
+
+impl<'a> PrecomputedReviewEvaluator<'a> {
+    fn new(evals: &'a [PrecomputedPositionEval]) -> Self {
+        Self { evals }
+    }
+}
+
+fn precomputed_to_evaluated(pre: &PrecomputedPositionEval, pos: &Chess) -> EvaluatedPosition {
+    let mut best_lines: Vec<BestMoves> = Vec::with_capacity(pre.lines.len());
+    for (idx, line) in pre.lines.iter().enumerate() {
+        let score_value = if let Some(m) = line.score_mate {
+            ScoreValue::Mate(m)
+        } else if let Some(cp) = line.score_cp {
+            ScoreValue::Cp(cp)
+        } else {
+            continue;
+        };
+
+        let mut sim = pos.clone();
+        let mut uci_moves = Vec::with_capacity(line.uci_moves.len().min(MAX_PV_LEN));
+        let mut san_moves = Vec::with_capacity(line.uci_moves.len().min(MAX_PV_LEN));
+        for raw_uci in line.uci_moves.iter().take(MAX_PV_LEN) {
+            let norm = normalize_uci_str(raw_uci);
+            let Ok(uci) = UciMove::from_ascii(norm.as_bytes()) else {
+                break;
+            };
+            let Ok(mv) = uci.to_move(&sim) else {
+                break;
+            };
+            let san = SanPlus::from_move_and_play_unchecked(&mut sim, mv);
+            uci_moves.push(norm);
+            san_moves.push(san.to_string());
+        }
+
+        best_lines.push(BestMoves {
+            depth: line.depth,
+            score: Score {
+                value: score_value,
+                wdl: None,
+                lower_bound: None,
+                upper_bound: None,
+            },
+            uci_moves,
+            san_moves,
+            multipv: (idx + 1) as u16,
+            ..BestMoves::default()
+        });
+    }
+
+    if best_lines.is_empty() {
+        draw_fallback_evaluation()
+    } else {
+        EvaluatedPosition { best_lines }
+    }
+}
+
+impl ReviewEvaluator for PrecomputedReviewEvaluator<'_> {
+    async fn new_game(&mut self, cancel: &AtomicBool, _cancel_notify: &Notify) -> Result<(), Error> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Error::AnalysisCancelled);
+        }
+        Ok(())
+    }
+
+    async fn evaluate(
+        &mut self,
+        _position_fen: &str,
+        _start_fen: &str,
+        moves: &[String],
+        pos: &Chess,
+        _multipv: u16,
+        _go_mode: &GoMode,
+        cancel: &AtomicBool,
+        _cancel_notify: &Notify,
+    ) -> Result<EvaluatedPosition, Error> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Error::AnalysisCancelled);
+        }
+        if pos.is_game_over() {
+            return Ok(terminal_evaluation(pos));
+        }
+        let idx = moves.len();
+        if let Some(pre) = self.evals.get(idx) {
+            Ok(precomputed_to_evaluated(pre, pos))
+        } else {
+            Ok(draw_fallback_evaluation())
+        }
+    }
+
+    async fn shutdown(&mut self) -> Result<(), Error> {
         Ok(())
     }
 }
@@ -2716,6 +2933,8 @@ where
             match evaluator
                 .evaluate(
                     &fens[idx],
+                    &start_fen,
+                    &played_ucis[..idx],
                     &positions[idx],
                     2,
                     &request.go_mode,
@@ -3030,6 +3249,8 @@ where
             let threat_eval = match evaluator
                 .evaluate(
                     &flipped_fen,
+                    &flipped_fen,
+                    &[],
                     &flipped_pos,
                     1,
                     &probe_mode,
@@ -3343,7 +3564,9 @@ where
     })
 }
 
-/// Convenience wrapper spawning a `UciReviewEvaluator` for production Tauri commands.
+/// Convenience wrapper spawning a `UciReviewEvaluator` for production Tauri commands,
+/// or using a zero-subprocess `PrecomputedReviewEvaluator` when `request.precomputed_evals`
+/// already supplies evaluations for every mainline position (e.g. from the native Analysis Report).
 #[allow(dead_code)]
 pub async fn run_game_review_with_uci<F, O>(
     request: &GameReviewRequest,
@@ -3357,6 +3580,24 @@ where
     F: FnMut(GameReviewProgress),
     O: Fn(&str) -> Option<OpeningPersonalRecord>,
 {
+    if let Some(precomputed) = request.precomputed_evals.as_ref() {
+        if precomputed.len() == request.moves_uci.len() + 1 {
+            let mut evaluator = PrecomputedReviewEvaluator::new(precomputed);
+            let mut precomputed_req = request.clone();
+            precomputed_req.enable_null_move_threat = Some(false);
+            return run_game_review_with_evaluator(
+                &precomputed_req,
+                language,
+                &mut evaluator,
+                cancel,
+                cancel_notify,
+                on_progress,
+                opening_record_lookup,
+            )
+            .await;
+        }
+    }
+
     let mut evaluator =
         UciReviewEvaluator::spawn(request.engine_path.clone(), &request.engine_options).await?;
     run_game_review_with_evaluator(
@@ -4356,7 +4597,9 @@ mod tests {
 
         async fn evaluate(
             &mut self,
-            fen: &str,
+            position_fen: &str,
+            _start_fen: &str,
+            _moves: &[String],
             pos: &Chess,
             multipv: u16,
             go_mode: &GoMode,
@@ -4366,8 +4609,9 @@ mod tests {
             if cancel.load(Ordering::SeqCst) {
                 return Err(Error::AnalysisCancelled);
             }
-            self.calls.push((fen.to_string(), multipv, go_mode.clone()));
-            if let Some(eval) = self.responses.get(&(fen.to_string(), multipv)) {
+            self.calls
+                .push((position_fen.to_string(), multipv, go_mode.clone()));
+            if let Some(eval) = self.responses.get(&(position_fen.to_string(), multipv)) {
                 return Ok(eval.clone());
             }
             let fallback_move = pos.legal_moves().into_iter().next();
@@ -4584,6 +4828,7 @@ mod tests {
             tone: Some("classic".to_string()),
             enable_null_move_threat: Some(true),
             force_recompute: false,
+            precomputed_evals: None,
         };
 
         let cancel = AtomicBool::new(false);
@@ -4691,6 +4936,7 @@ mod tests {
             tone: None,
             enable_null_move_threat: Some(false),
             force_recompute: false,
+            precomputed_evals: None,
         };
         let cancel = AtomicBool::new(true);
         let notify = Notify::new();
@@ -4832,6 +5078,7 @@ mod tests {
             tone: Some("classic".to_string()),
             enable_null_move_threat: Some(false),
             force_recompute: false,
+            precomputed_evals: None,
         };
 
         // Case 1: Non-mate ScoreValue::Cp(1000) -> ScoreValue::Cp(-1000) must NOT label "Voir le mat" / "Show mate"
@@ -5006,5 +5253,81 @@ mod tests {
                 .map(|a| a.label.as_str()),
             Some("Voir le mat")
         );
+    }
+
+    #[test]
+    fn bestmove_line_detection_handles_none_and_standard() {
+        assert!(is_bestmove_line("bestmove e2e4 ponder e7e5"));
+        assert!(is_bestmove_line("bestmove (none)"));
+        assert!(is_bestmove_line("bestmove 0000"));
+        assert!(is_bestmove_line("  bestmove (none)"));
+        assert!(!is_bestmove_line("info depth 14 score cp 25 pv e2e4"));
+        assert!(!is_bestmove_line("readyok"));
+    }
+
+    #[tokio::test]
+    async fn precomputed_evals_builds_full_review_without_spawning_engine() {
+        // Non-existent engine path proves zero subprocesses are spawned when precomputed_evals is supplied.
+        let request = GameReviewRequest {
+            start_fen: STANDARD_START_FEN.to_string(),
+            moves_uci: vec!["e2e4".to_string(), "e7e5".to_string()],
+            white_name: Some("White".to_string()),
+            black_name: Some("Black".to_string()),
+            white_elo: Some(1500),
+            black_elo: Some(1500),
+            player_name: None,
+            engine_path: PathBuf::from("/nonexistent/should-not-spawn"),
+            engine_name: "Rapport d'analyse".to_string(),
+            engine_options: Vec::new(),
+            go_mode: GoMode::Depth(18),
+            tone: Some("classic".to_string()),
+            enable_null_move_threat: Some(true),
+            force_recompute: true,
+            precomputed_evals: Some(vec![
+                PrecomputedPositionEval {
+                    lines: vec![PrecomputedLine {
+                        depth: 18,
+                        score_cp: Some(30),
+                        score_mate: None,
+                        uci_moves: vec!["e2e4".to_string(), "e7e5".to_string()],
+                    }],
+                },
+                PrecomputedPositionEval {
+                    lines: vec![PrecomputedLine {
+                        depth: 18,
+                        score_cp: Some(25),
+                        score_mate: None,
+                        uci_moves: vec!["e7e5".to_string(), "g1f3".to_string()],
+                    }],
+                },
+                PrecomputedPositionEval {
+                    lines: vec![PrecomputedLine {
+                        depth: 18,
+                        score_cp: Some(35),
+                        score_mate: None,
+                        uci_moves: vec!["g1f3".to_string(), "b8c6".to_string()],
+                    }],
+                },
+            ]),
+        };
+
+        let cancel = AtomicBool::new(false);
+        let notify = Notify::new();
+        let report = run_game_review_with_uci(
+            &request,
+            "fr",
+            &cancel,
+            &notify,
+            |_| {},
+            |_| None,
+        )
+        .await
+        .expect("precomputed review should succeed without spawning UCI binary");
+
+        assert_eq!(report.plies.len(), 2);
+        assert_eq!(report.analysis_depth, 18);
+        assert_eq!(report.plies[0].best_san, "e4");
+        assert_eq!(report.plies[1].best_san, "e5");
+        assert_eq!(report.plies[0].refutation_pv_san.first().map(String::as_str), Some("e5"));
     }
 }

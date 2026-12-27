@@ -8,6 +8,7 @@ import {
 } from "@/bindings";
 import { getMainLine } from "@/utils/chess";
 import type { TreeNode } from "@/utils/treeReducer";
+import { recordNativeAnalysisReport } from "@/components/coach/coachReviewState";
 import type { TreeStore } from "./tree";
 
 const reports = new Map<string, { store: TreeStore; cancel: () => void }>();
@@ -75,15 +76,17 @@ export async function runReport(tab: string, store: TreeStore, request: ReportRe
 
     try {
         setReportInProgress(true, id);
+        const mainlineMoves = getMainLine(root);
         const analysis = await commands.analyzeGame(
             id,
             request.engine,
             request.goMode,
-            { ...request.settings, fen: root.fen, moves: getMainLine(root) },
+            { ...request.settings, fen: root.fen, moves: mainlineMoves },
             request.engineSettings,
             channel,
         );
         if (analysis.status === "ok" && store.getState().report.id === id) {
+            recordNativeAnalysisReport(root.fen, mainlineMoves, request.engine, analysis.data);
             addAnalysis(analysis.data, { ...options, streamed });
         }
     } finally {

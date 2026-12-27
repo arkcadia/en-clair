@@ -75,7 +75,13 @@ import {
 } from "./coachBoardContext";
 import { CoachMarkdown } from "./CoachMarkdown";
 import { CoachReviewReportCard } from "./CoachReviewReportCard";
-import { coachBoardOverrideAtom, coachReviewOverlayShapesAtom } from "./coachReviewState";
+import {
+  coachBoardOverrideAtom,
+  coachReviewOverlayShapesAtom,
+  makeNativeAnalysisKey,
+  nativeAnalysisReportsAtom,
+  resolvePrecomputedReviewSource,
+} from "./coachReviewState";
 import { CoachReviewWalkthrough } from "./CoachReviewWalkthrough";
 import {
   formatCoachScoreCp,
@@ -451,6 +457,16 @@ export function CoachBoardPanel() {
   const startFen = root.fen;
   const movesUci = useMemo(() => extractMainlineMovesUci(root), [root]);
   const reviewGameKey = `${reviewTabKey}:${startFen}:${movesUci.join(" ")}`;
+  const nativeAnalysisReports = useAtomValue(nativeAnalysisReportsAtom);
+  const nativeAnalysisKey = useMemo(
+    () => makeNativeAnalysisKey(startFen, movesUci),
+    [startFen, movesUci],
+  );
+  const precomputedReviewSource = useMemo(
+    () => resolvePrecomputedReviewSource(root, movesUci, nativeAnalysisReports[nativeAnalysisKey]),
+    [root, movesUci, nativeAnalysisReports, nativeAnalysisKey],
+  );
+  const autoImportedSigRef = useRef<Record<string, string>>({});
 
   const firstVariationIdx = position.findIndex((idx) => idx !== 0);
   const isInVariation = firstVariationIdx !== -1;
@@ -516,6 +532,80 @@ export function CoachBoardPanel() {
   const activeReviewError =
     reviewErrorState?.key === reviewGameKey ? reviewErrorState.message : null;
 
+  // Automatically reuse an existing native Analysis Report (or already-scored mainline
+  // TreeNodes) so switching from the Analysis tab to the Coach tab builds the full
+  // Game Review instantaneously without re-running Stockfish.
+  useEffect(() => {
+    if (activeView !== "review") return;
+    if (movesUci.length === 0 || !precomputedReviewSource) return;
+    if (reviewRunningState !== null) return;
+
+    const alreadyImportedSig = autoImportedSigRef.current[reviewGameKey];
+    if (alreadyImportedSig === precomputedReviewSource.signature) return;
+    if (activeReport !== null && precomputedReviewSource.source !== "native_report") {
+      return;
+    }
+
+    autoImportedSigRef.current[reviewGameKey] = precomputedReviewSource.signature;
+    const capturedKey = reviewGameKey;
+    const reqId = reviewReqIdRef.current + 1;
+    reviewReqIdRef.current = reqId;
+    const channel = new Channel<GameReviewProgress>();
+    let cancelled = false;
+
+    void commands
+      .coachRunGameReview(
+        {
+          start_fen: startFen,
+          moves_uci: movesUci,
+          white_name: headers.white?.trim() || null,
+          black_name: headers.black?.trim() || null,
+          white_elo: whiteElo,
+          black_elo: blackElo,
+          player_name: playerName,
+          engine_path: selectedEngine?.path ?? "",
+          engine_name: precomputedReviewSource.engineName,
+          engine_options: [],
+          go_mode: { t: "Depth", c: Math.max(1, Math.round(precomputedReviewSource.depth)) },
+          tone: reviewTone,
+          enable_null_move_threat: false,
+          force_recompute: true,
+          precomputed_evals: precomputedReviewSource.evals,
+        },
+        channel,
+      )
+      .then((res) => {
+        if (cancelled || reviewReqIdRef.current !== reqId) return;
+        const report = unwrap(res);
+        setReportsByKey((prev) => ({
+          ...prev,
+          [capturedKey]: report,
+        }));
+      })
+      .catch(() => {
+        // Silent fallback: user can still run Stockfish manually if auto-import fails.
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeView,
+    activeReport,
+    reviewGameKey,
+    reviewRunningState,
+    precomputedReviewSource,
+    startFen,
+    movesUci,
+    headers.white,
+    headers.black,
+    whiteElo,
+    blackElo,
+    playerName,
+    selectedEngine?.path,
+    reviewTone,
+  ]);
+
   const handleViewChange = (value: string) => {
     const nextView = value as CoachPanelView;
     if (activeView === "review" && nextView === "position") {
@@ -571,6 +661,7 @@ export function CoachBoardPanel() {
             tone: reviewTone,
             enable_null_move_threat: enableNullMoveThreat,
             force_recompute: forceRecompute,
+            precomputed_evals: null,
           },
           channel,
         ),

@@ -114,6 +114,7 @@ impl BaseEngine {
         self.log_gui(cmd);
         let msg = format!("{}\n", cmd);
         self.stdin.write_all(msg.as_bytes()).await?;
+        self.stdin.flush().await?;
         Ok(())
     }
 
