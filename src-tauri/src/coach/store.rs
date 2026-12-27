@@ -70,17 +70,23 @@ pub struct CoachState {
     inner: Arc<Mutex<Option<CoachStore>>>,
     batch_active: Arc<AtomicBool>,
     batch_cancel: Arc<AtomicBool>,
+    batch_cancel_notify: Arc<tokio::sync::Notify>,
     sparring: SparringManager,
 }
 
 pub struct BatchRunGuard {
     active: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
 }
 
 impl BatchRunGuard {
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
         self.cancel.clone()
+    }
+
+    pub fn cancel_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.cancel_notify.clone()
     }
 }
 
@@ -132,18 +138,26 @@ impl CoachState {
         Ok(BatchRunGuard {
             active: self.batch_active.clone(),
             cancel: self.batch_cancel.clone(),
+            cancel_notify: self.batch_cancel_notify.clone(),
         })
     }
 
-    /// Signals cancellation for the currently active batch analysis.
+    /// Signals immediate cancellation for the currently active batch analysis,
+    /// waking any in-flight engine wait via `Notify`.
     /// Returns `true` if a batch was active, `false` otherwise.
     pub fn cancel_batch(&self) -> bool {
         if self.batch_active.load(Ordering::SeqCst) {
             self.batch_cancel.store(true, Ordering::SeqCst);
+            self.batch_cancel_notify.notify_waiters();
             true
         } else {
             false
         }
+    }
+
+    /// Returns whether a coach batch analysis is currently running.
+    pub fn is_batch_running(&self) -> bool {
+        self.batch_active.load(Ordering::SeqCst)
     }
 
     pub fn sparring_manager(&self) -> SparringManager {
@@ -279,12 +293,25 @@ impl CoachStore {
 
         let config = Config::default().access_mode(AccessMode::ReadWrite)?;
         let conn = Connection::open_with_flags(db_path, config)?;
+        // Cap DuckDB's buffer manager & worker threads so `coach.duckdb` never retains
+        // gigabytes of idle system RAM (DuckDB defaults to 80% of host RAM).
+        conn.execute_batch(
+            "SET memory_limit = '256MB';
+             SET threads = 2;
+             SET preserve_insertion_order = false;",
+        )?;
         conn.execute_batch(SCHEMA_SQL)?;
 
         Ok(Self {
             db_path: db_path.to_path_buf(),
             conn,
         })
+    }
+
+    /// Flushes DuckDB WAL and compacts in-memory row groups after heavy batch writes.
+    pub fn checkpoint(&self) -> Result<(), Error> {
+        self.conn.execute_batch("CHECKPOINT;")?;
+        Ok(())
     }
 
     pub fn conn(&self) -> &Connection {
@@ -309,6 +336,7 @@ impl CoachStore {
             schema_version,
             analyzed_games_count,
             critical_moments_count,
+            batch_running: false,
         })
     }
 
@@ -2074,6 +2102,24 @@ mod tests {
                 "srs_review_logs",
             ]
         );
+
+        // Verify DuckDB memory_limit and threads bounds are applied and CHECKPOINT succeeds.
+        let mem_limit: String = store
+            .conn
+            .query_row("SELECT current_setting('memory_limit')", [], |r| r.get(0))
+            .unwrap();
+        let threads: i64 = store
+            .conn
+            .query_row("SELECT CAST(current_setting('threads') AS BIGINT)", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(
+            mem_limit.contains("256") || mem_limit.contains("244"),
+            "unexpected DuckDB memory_limit: {mem_limit}"
+        );
+        assert_eq!(threads, 2);
+        store.checkpoint().unwrap();
     }
 
     #[test]

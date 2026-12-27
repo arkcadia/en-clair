@@ -66,6 +66,7 @@ pub struct CoachStatus {
     pub schema_version: String,
     pub analyzed_games_count: u32,
     pub critical_moments_count: u32,
+    pub batch_running: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -137,9 +138,13 @@ pub async fn coach_get_status(
     let db_path = app.path().app_data_dir()?.join("coach.duckdb");
     let coach_state = state.coach.clone();
 
-    tokio::task::spawn_blocking(move || coach_state.with_store(&db_path, |store| store.status()))
-        .await
-        .map_err(|err| std::io::Error::other(err.to_string()))?
+    tokio::task::spawn_blocking(move || {
+        let mut status = coach_state.with_store(&db_path, |store| store.status())?;
+        status.batch_running = coach_state.is_batch_running();
+        Ok(status)
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
 }
 
 #[tauri::command]

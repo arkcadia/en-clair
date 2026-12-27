@@ -2,23 +2,25 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use log::warn;
 use shakmaty::{
-    fen::Fen, uci::UciMove, CastlingMode, Chess, Color, EnPassantMode, FromSetup, Position,
+    fen::Fen, san::SanPlus, uci::UciMove, CastlingMode, Chess, Color, EnPassantMode, FromSetup,
+    Position, Role,
 };
+use tokio::sync::Notify;
 use vampirc_uci::{
     parse_one,
-    uci::{Score, ScoreValue},
+    uci::{Score, ScoreValue, UciInfoAttribute},
     UciMessage,
 };
 
 use crate::{
-    chess::{naive_eval, parse_uci_attrs, BestMoves},
+    chess::BestMoves,
     db::get_duckdb_pool,
-    engine::{parse_fen_and_apply_moves, BaseEngine, EngineOption, EngineReader, GoMode},
+    engine::{BaseEngine, EngineOption, EngineReader, GoMode},
     error::Error,
     opening::get_opening_info_from_fens,
     AppState,
@@ -37,6 +39,12 @@ use super::{
 };
 
 const STANDARD_START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+const OPENING_LOOKUP_MAX_PLIES: usize = 36;
+const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(150);
+const DEFAULT_BATCH_HASH_MB: u32 = 64;
+const MAX_BATCH_HASH_MB: u32 = 128;
+const MAX_QSEARCH_DEPTH: u8 = 4;
+const QSEARCH_INF: i32 = 100_000;
 
 /// Result of evaluating a single chess position.
 /// All `BestMoves.score` values follow `crate::chess::parse_uci_attrs` convention:
@@ -46,22 +54,202 @@ pub struct EvaluatedPosition {
     pub best_lines: Vec<BestMoves>,
 }
 
+/// Caps interactive engine options (`Hash`, `Threads`) for background batch runs so
+/// Stockfish does not starve CPU cores or allocate gigabytes of RAM while the UI is active.
+pub fn clamp_batch_engine_options(
+    engine_options: &[EngineOption],
+    cpu_count: usize,
+) -> Vec<EngineOption> {
+    let max_threads = (cpu_count / 2).max(1) as u32;
+    let default_threads = max_threads.min(4);
+
+    let mut out = Vec::with_capacity(engine_options.len() + 2);
+    let mut saw_hash = false;
+    let mut saw_threads = false;
+
+    for opt in engine_options {
+        if opt.name.eq_ignore_ascii_case("UCI_Chess960")
+            || opt.name.eq_ignore_ascii_case("MultiPV")
+        {
+            continue;
+        }
+        if opt.name.eq_ignore_ascii_case("Hash") {
+            saw_hash = true;
+            let clamped = opt
+                .value
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(DEFAULT_BATCH_HASH_MB)
+                .clamp(16, MAX_BATCH_HASH_MB);
+            out.push(EngineOption {
+                name: "Hash".to_string(),
+                value: clamped.to_string(),
+            });
+            continue;
+        }
+        if opt.name.eq_ignore_ascii_case("Threads") {
+            saw_threads = true;
+            let clamped = opt
+                .value
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(default_threads)
+                .clamp(1, max_threads);
+            out.push(EngineOption {
+                name: "Threads".to_string(),
+                value: clamped.to_string(),
+            });
+            continue;
+        }
+        out.push(opt.clone());
+    }
+
+    if !saw_hash {
+        out.push(EngineOption {
+            name: "Hash".to_string(),
+            value: DEFAULT_BATCH_HASH_MB.to_string(),
+        });
+    }
+    if !saw_threads {
+        out.push(EngineOption {
+            name: "Threads".to_string(),
+            value: default_threads.to_string(),
+        });
+    }
+
+    out
+}
+
 /// Engine abstraction decoupled from the UCI subprocess so the analysis pipeline
 /// can be unit-tested deterministically without an external Stockfish binary.
 pub trait PositionEvaluator: Send {
-    fn new_game(&mut self) -> impl Future<Output = Result<(), Error>> + Send;
+    fn new_game(
+        &mut self,
+        cancel: &AtomicBool,
+        cancel_notify: &Notify,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 
     fn evaluate(
         &mut self,
-        initial_fen: &str,
-        uci_moves: &[String],
+        current_fen: &str,
+        pos: &Chess,
+        ply: usize,
         go_mode: &GoMode,
+        cancel: &AtomicBool,
+        cancel_notify: &Notify,
     ) -> impl Future<Output = Result<EvaluatedPosition, Error>> + Send;
 
     fn shutdown(&mut self) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
+/// Lightweight raw UCI line captured during search without replaying moves or formatting SAN.
+#[derive(Debug, Clone)]
+struct RawUciLine {
+    multipv: u16,
+    depth: u32,
+    nodes: u64,
+    nps: u32,
+    score: Score,
+    pv_uci: Vec<String>,
+}
+
+fn extract_raw_uci_line(attrs: Vec<UciInfoAttribute>) -> Option<RawUciLine> {
+    let mut multipv: u16 = 1;
+    let mut depth: u32 = 0;
+    let mut nodes: u64 = 0;
+    let mut nps: u32 = 0;
+    let mut score: Option<Score> = None;
+    let mut pv_uci: Vec<String> = Vec::new();
+
+    for attr in attrs {
+        match attr {
+            UciInfoAttribute::MultiPv(mpv) => multipv = mpv,
+            UciInfoAttribute::Depth(d) => depth = d,
+            UciInfoAttribute::Nodes(n) => nodes = n,
+            UciInfoAttribute::Nps(n) => nps = n.min(u64::from(u32::MAX)) as u32,
+            UciInfoAttribute::Score(s) => score = Some(s),
+            UciInfoAttribute::Pv(moves) => {
+                pv_uci = moves.into_iter().take(12).map(|m| m.to_string()).collect();
+            }
+            _ => {}
+        }
+    }
+
+    let score = score?;
+    if pv_uci.is_empty() {
+        return None;
+    }
+    if score.lower_bound == Some(true) || score.upper_bound == Some(true) {
+        return None;
+    }
+
+    Some(RawUciLine {
+        multipv,
+        depth,
+        nodes,
+        nps,
+        score,
+        pv_uci,
+    })
+}
+
+fn invert_white_pov_score(score: Score) -> Score {
+    let new_value = match score.value {
+        ScoreValue::Cp(x) => ScoreValue::Cp(x.saturating_neg()),
+        ScoreValue::Mate(x) => ScoreValue::Mate(x.saturating_neg()),
+    };
+    let new_wdl = score.wdl.map(|(w, d, l)| (l, d, w));
+    Score {
+        value: new_value,
+        wdl: new_wdl,
+        ..score
+    }
+}
+
+/// Converts a finalized `RawUciLine` into `BestMoves` using the already-constructed `Chess`
+/// position (called only ONCE per evaluated ply after `bestmove`, never per intermediate `info` line).
+fn finalize_raw_uci_line(raw: RawUciLine, pos: &Chess) -> Option<BestMoves> {
+    let mut sim = pos.clone();
+    let turn = sim.turn();
+    let mut san_moves = Vec::with_capacity(raw.pv_uci.len());
+    let mut uci_moves = Vec::with_capacity(raw.pv_uci.len());
+
+    for uci_str in &raw.pv_uci {
+        let Ok(uci) = UciMove::from_ascii(uci_str.as_bytes()) else {
+            break;
+        };
+        let Ok(mv) = uci.to_move(&sim) else {
+            break;
+        };
+        let san = SanPlus::from_move_and_play_unchecked(&mut sim, mv);
+        san_moves.push(san.to_string());
+        uci_moves.push(uci_str.clone());
+    }
+
+    if san_moves.is_empty() {
+        return None;
+    }
+
+    let score = if turn == Color::Black {
+        invert_white_pov_score(raw.score)
+    } else {
+        raw.score
+    };
+
+    Some(BestMoves {
+        nodes: raw.nodes,
+        depth: raw.depth,
+        score,
+        uci_moves,
+        san_moves,
+        multipv: raw.multipv,
+        nps: raw.nps,
+    })
+}
+
 /// Persistent single-process UCI evaluator reused across an entire batch run.
+/// Disables unbounded UCI log retention, caps `Hash`/`Threads`, and supports instant
+/// preemptive cancellation via `tokio::select!` + `Notify`.
 pub struct UciPositionEvaluator {
     base: BaseEngine,
     reader: EngineReader,
@@ -76,16 +264,17 @@ impl UciPositionEvaluator {
         multipv: u16,
     ) -> Result<Self, Error> {
         let mut base = BaseEngine::spawn(engine_path).await?;
+        base.disable_logging();
         base.init_uci().await?;
 
+        let cpu_count = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4);
+        let safe_options = clamp_batch_engine_options(engine_options, cpu_count);
+
         let multipv = multipv.max(1);
-        for opt in engine_options {
-            if opt.name.eq_ignore_ascii_case("UCI_Chess960")
-                || opt.name.eq_ignore_ascii_case("MultiPV")
-            {
-                continue;
-            }
-            base.set_option(&opt.name, &opt.value).await?;
+        for opt in &safe_options {
+            let _ = base.set_option(&opt.name, &opt.value).await;
         }
         base.set_option("MultiPV", multipv).await?;
         base.send("isready").await?;
@@ -101,39 +290,68 @@ impl UciPositionEvaluator {
         })
     }
 
-    async fn wait_ready(&mut self) -> Result<(), Error> {
+    async fn wait_ready(&mut self, cancel: &AtomicBool, cancel_notify: &Notify) -> Result<(), Error> {
+        let notified = cancel_notify.notified();
+        tokio::pin!(notified);
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Error::AnalysisCancelled);
+        }
+
         self.base.send("isready").await?;
-        while let Some(line) = self.reader.next_line().await? {
-            self.base.log_engine(&line);
-            if line.starts_with("readyok") {
-                return Ok(());
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut notified => {
+                    let _ = self.base.stop().await;
+                    return Err(Error::AnalysisCancelled);
+                }
+                line_res = self.reader.next_line() => {
+                    let Some(line) = line_res? else {
+                        return Err(Error::EngineDisconnected);
+                    };
+                    if line.starts_with("readyok") {
+                        return Ok(());
+                    }
+                }
             }
         }
-        Err(Error::EngineDisconnected)
     }
 }
 
 impl PositionEvaluator for UciPositionEvaluator {
-    async fn new_game(&mut self) -> Result<(), Error> {
+    async fn new_game(&mut self, cancel: &AtomicBool, cancel_notify: &Notify) -> Result<(), Error> {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Error::AnalysisCancelled);
+        }
         self.base.send("ucinewgame").await?;
-        self.wait_ready().await
+        self.wait_ready(cancel, cancel_notify).await
     }
 
     async fn evaluate(
         &mut self,
-        initial_fen: &str,
-        uci_moves: &[String],
+        current_fen: &str,
+        pos: &Chess,
+        _ply: usize,
         go_mode: &GoMode,
+        cancel: &AtomicBool,
+        cancel_notify: &Notify,
     ) -> Result<EvaluatedPosition, Error> {
-        let fen: Fen = initial_fen.parse()?;
-        let castling_mode = CastlingMode::detect(fen.as_setup());
-        let pos = parse_fen_and_apply_moves(initial_fen, uci_moves)?;
-
         if pos.is_game_over() {
-            return Ok(terminal_evaluation(&pos));
+            return Ok(terminal_evaluation(pos));
         }
 
-        let is_960 = castling_mode.is_chess960();
+        // Register Notify waiter BEFORE checking AtomicBool to prevent any lost wakeup.
+        let notified = cancel_notify.notified();
+        tokio::pin!(notified);
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Error::AnalysisCancelled);
+        }
+
+        let is_960 = current_fen
+            .parse::<Fen>()
+            .ok()
+            .map(|f| CastlingMode::detect(f.as_setup()).is_chess960())
+            .unwrap_or(false);
         if self.last_chess960 != Some(is_960) {
             self.base
                 .set_option("UCI_Chess960", if is_960 { "true" } else { "false" })
@@ -146,61 +364,74 @@ impl PositionEvaluator for UciPositionEvaluator {
             .min(pos.legal_moves().len() as u16)
             .max(1);
 
-        self.base.set_position(initial_fen, uci_moves).await?;
+        // Send only the current FEN (zero move-history replay overhead per ply).
+        self.base.set_position(current_fen, &[]).await?;
         self.base.go(go_mode).await?;
 
-        let mut best_lines: Vec<BestMoves> = Vec::new();
-        let mut pending: Vec<BestMoves> = Vec::new();
+        let mut best_raw: Vec<RawUciLine> = Vec::new();
+        let mut pending: Vec<RawUciLine> = Vec::new();
         let mut last_depth = 0u32;
 
-        while let Some(line) = self.reader.next_line().await? {
-            self.base.log_engine(&line);
-            match parse_one(&line) {
-                UciMessage::Info(attrs) => {
-                    if let Ok(bm) = parse_uci_attrs(attrs, &fen, uci_moves) {
-                        if bm.score.lower_bound == Some(true) || bm.score.upper_bound == Some(true)
-                        {
-                            continue;
-                        }
-                        let cur_multipv = bm.multipv;
-                        let cur_depth = bm.depth;
-                        if cur_multipv as usize == pending.len() + 1 {
-                            pending.push(bm);
-                            if cur_multipv == real_multipv {
-                                if pending.iter().all(|x| x.depth == cur_depth)
-                                    && cur_depth >= last_depth
-                                {
-                                    best_lines = pending.clone();
-                                    last_depth = cur_depth;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut notified => {
+                    let _ = self.base.stop().await;
+                    return Err(Error::AnalysisCancelled);
+                }
+                line_res = self.reader.next_line() => {
+                    let Some(line) = line_res? else {
+                        return Err(Error::EngineDisconnected);
+                    };
+                    match parse_one(&line) {
+                        UciMessage::Info(attrs) => {
+                            if let Some(raw) = extract_raw_uci_line(attrs) {
+                                let cur_multipv = raw.multipv;
+                                let cur_depth = raw.depth;
+                                if cur_multipv as usize == pending.len() + 1 {
+                                    pending.push(raw);
+                                    if cur_multipv == real_multipv {
+                                        if pending.iter().all(|x| x.depth == cur_depth)
+                                            && cur_depth >= last_depth
+                                        {
+                                            best_raw = pending.clone();
+                                            last_depth = cur_depth;
+                                        }
+                                        pending.clear();
+                                    }
+                                } else if cur_multipv == 1 {
+                                    pending.clear();
+                                    pending.push(raw);
+                                    if real_multipv == 1 && cur_depth >= last_depth {
+                                        best_raw = pending.clone();
+                                        last_depth = cur_depth;
+                                        pending.clear();
+                                    }
                                 }
-                                pending.clear();
-                            }
-                        } else if cur_multipv == 1 {
-                            pending.clear();
-                            pending.push(bm);
-                            if real_multipv == 1 && cur_depth >= last_depth {
-                                best_lines = pending.clone();
-                                last_depth = cur_depth;
-                                pending.clear();
                             }
                         }
+                        UciMessage::BestMove { .. } => {
+                            if best_raw.is_empty() && !pending.is_empty() {
+                                best_raw = pending;
+                            }
+                            break;
+                        }
+                        _ => {}
                     }
                 }
-                UciMessage::BestMove { .. } => {
-                    if best_lines.is_empty() && !pending.is_empty() {
-                        best_lines = pending;
-                    }
-                    break;
-                }
-                _ => {}
             }
         }
+
+        let best_lines = best_raw
+            .into_iter()
+            .filter_map(|raw| finalize_raw_uci_line(raw, pos))
+            .collect();
 
         Ok(EvaluatedPosition { best_lines })
     }
 
     async fn shutdown(&mut self) -> Result<(), Error> {
-        let _ = self.base.quit().await;
+        self.base.terminate().await;
         Ok(())
     }
 }
@@ -209,8 +440,6 @@ impl PositionEvaluator for UciPositionEvaluator {
 /// ensuring mate deliveries and stalemate blunders are always scored accurately.
 pub fn terminal_evaluation(pos: &Chess) -> EvaluatedPosition {
     let value = if pos.is_checkmate() {
-        // If White is to move and checkmated, Black won -> Mate(-1) from White's POV.
-        // If Black is to move and checkmated, White won -> Mate(+1) from White's POV.
         if pos.turn() == Color::White {
             ScoreValue::Mate(-1)
         } else {
@@ -231,6 +460,84 @@ pub fn terminal_evaluation(pos: &Chess) -> EvaluatedPosition {
             ..BestMoves::default()
         }],
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fast, depth-bounded sacrifice check (computed ONLY on critical moments)
+// ---------------------------------------------------------------------------
+
+fn piece_cp_value(role: Role) -> i32 {
+    match role {
+        Role::Pawn => 100,
+        Role::Knight => 320,
+        Role::Bishop => 330,
+        Role::Rook => 500,
+        Role::Queen => 900,
+        Role::King => 0,
+    }
+}
+
+fn material_eval_pov(pos: &Chess) -> i32 {
+    let board = pos.board();
+    let score_side = |c: Color| -> i32 {
+        let mut total = 0;
+        for role in [
+            Role::Pawn,
+            Role::Knight,
+            Role::Bishop,
+            Role::Rook,
+            Role::Queen,
+        ] {
+            total += board.by_role(role).intersect(board.by_color(c)).count() as i32
+                * piece_cp_value(role);
+        }
+        total
+    };
+    score_side(pos.turn()) - score_side(!pos.turn())
+}
+
+fn bounded_qsearch(pos: &Chess, mut alpha: i32, beta: i32, depth_left: u8) -> i32 {
+    let stand_pat = material_eval_pov(pos);
+    if depth_left == 0 || stand_pat >= beta {
+        return stand_pat.min(beta);
+    }
+    if alpha < stand_pat {
+        alpha = stand_pat;
+    }
+
+    let mut captures: Vec<_> = pos
+        .legal_moves()
+        .into_iter()
+        .filter(|m| m.is_capture())
+        .collect();
+    captures.sort_by(|a, b| {
+        let av = a.capture().map(piece_cp_value).unwrap_or(0);
+        let bv = b.capture().map(piece_cp_value).unwrap_or(0);
+        bv.cmp(&av)
+    });
+
+    for capture in captures {
+        let mut next = pos.clone();
+        next.play_unchecked(capture);
+        let score = -bounded_qsearch(&next, -beta, -alpha, depth_left - 1);
+        if score >= beta {
+            return beta;
+        }
+        if score > alpha {
+            alpha = score;
+        }
+    }
+
+    alpha
+}
+
+fn is_sacrifice_bounded(prev_pos: &Chess, cur_pos: &Chess) -> bool {
+    if cur_pos.is_game_over() {
+        return false;
+    }
+    let prev_eval = bounded_qsearch(prev_pos, -QSEARCH_INF, QSEARCH_INF, MAX_QSEARCH_DEPTH);
+    let cur_eval = -bounded_qsearch(cur_pos, -QSEARCH_INF, QSEARCH_INF, MAX_QSEARCH_DEPTH);
+    prev_eval > cur_eval + 100
 }
 
 fn player_result(game_result: &str, player_color: Color) -> &'static str {
@@ -270,8 +577,9 @@ fn parse_start_position(initial_fen: Option<&str>) -> Result<(String, Chess), Er
 
 /// Analyzes a single game using any `PositionEvaluator` implementation.
 /// Evaluates positions in **reversed** order to maximize engine transposition-table hits,
-/// checks `cancel` between every position, and builds both the summary `AnalyzedGameRecord`
-/// and the detected `CriticalMomentRecord` list.
+/// supports instant preemptive cancellation via `cancel` + `cancel_notify`, and builds
+/// both the summary `AnalyzedGameRecord` and the detected `CriticalMomentRecord` list.
+#[allow(clippy::too_many_arguments)]
 pub async fn analyze_game_with_evaluator<E: PositionEvaluator, F>(
     game: &CoachGameRecord,
     source_db_key: &str,
@@ -280,6 +588,7 @@ pub async fn analyze_game_with_evaluator<E: PositionEvaluator, F>(
     go_mode: &GoMode,
     evaluator: &mut E,
     cancel: &AtomicBool,
+    cancel_notify: &Notify,
     mut on_ply_progress: F,
 ) -> Result<(AnalyzedGameRecord, Vec<CriticalMomentRecord>), Error>
 where
@@ -305,11 +614,9 @@ where
         ),
     };
 
-    let (initial_fen, mut chess) = parse_start_position(game.initial_fen.as_deref())?;
+    let (_initial_fen, mut chess) = parse_start_position(game.initial_fen.as_deref())?;
     let mut positions: Vec<Chess> = Vec::with_capacity(game.moves.len() + 1);
     let mut fens: Vec<String> = Vec::with_capacity(game.moves.len() + 1);
-    let mut uci_moves: Vec<String> = Vec::with_capacity(game.moves.len());
-    let mut sacrifices: Vec<bool> = Vec::with_capacity(game.moves.len());
 
     positions.push(chess.clone());
     fens.push(Fen::from_position(&chess, EnPassantMode::Legal).to_string());
@@ -317,28 +624,18 @@ where
     for mv in &game.moves {
         let uci = UciMove::from_ascii(mv.uci.as_bytes())?;
         let chess_move = uci.to_move(&chess)?;
-        let prev_pos = chess.clone();
         chess.play_unchecked(chess_move);
-        let cur_pos = chess.clone();
-
-        let is_sacrifice = if !cur_pos.is_game_over() {
-            let prev_eval = naive_eval(&prev_pos);
-            let cur_eval = -naive_eval(&cur_pos);
-            prev_eval > cur_eval + 100
-        } else {
-            false
-        };
-
-        uci_moves.push(mv.uci.clone());
-        sacrifices.push(is_sacrifice);
-        positions.push(cur_pos);
+        positions.push(chess.clone());
         fens.push(Fen::from_position(&chess, EnPassantMode::Legal).to_string());
     }
 
     let phases = compute_game_phases(&positions);
     let move_times = compute_move_times(&game.moves, game.time_control.as_deref());
     let time_class = classify_time_control(game.time_control.as_deref());
-    let (opening_eco, opening_name) = match get_opening_info_from_fens(&fens) {
+
+    // Limit opening table scan to the first 36 plies (standard opening horizon).
+    let opening_slice = &fens[..fens.len().min(OPENING_LOOKUP_MAX_PLIES)];
+    let (opening_eco, opening_name) = match get_opening_info_from_fens(opening_slice) {
         Some((eco, name)) => (eco, Some(name)),
         None => (None, None),
     };
@@ -359,7 +656,14 @@ where
                 terminal_evaluation(&positions[idx])
             } else {
                 evaluator
-                    .evaluate(&initial_fen, &uci_moves[..idx], go_mode)
+                    .evaluate(
+                        &fens[idx],
+                        &positions[idx],
+                        idx,
+                        go_mode,
+                        cancel,
+                        cancel_notify,
+                    )
                     .await?
             };
 
@@ -431,6 +735,9 @@ where
                 .collect::<Vec<_>>()
                 .join(" ");
 
+            // Compute sacrifice flag lazily ONLY for critical moments with bounded qsearch.
+            let is_sacrifice = is_sacrifice_bounded(&positions[move_idx], &positions[move_idx + 1]);
+
             let tags = classify_moment(&MomentClassificationInput {
                 fen_before: mv.fen_before.clone(),
                 played_uci: mv.uci.clone(),
@@ -444,7 +751,7 @@ where
                 time_class: time_class.to_string(),
                 clock_remaining_sec: mv.clock_sec,
                 move_time_sec: move_times[move_idx],
-                is_sacrifice: sacrifices[move_idx],
+                is_sacrifice,
             });
             let tactical_tags = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
 
@@ -467,7 +774,7 @@ where
                 phase: phases[move_idx].to_string(),
                 clock_remaining_sec: mv.clock_sec,
                 move_time_sec: move_times[move_idx],
-                is_sacrifice: sacrifices[move_idx],
+                is_sacrifice,
                 tactical_tags,
                 concepts_json: None,
                 explanation_md: None,
@@ -507,10 +814,11 @@ where
     Ok((analyzed_game, moments))
 }
 
-/// Core incremental batch orchestrator, parameterized over `PositionEvaluator` and game loader
-/// so it can be exercised end-to-end in unit tests as well as production Tauri commands.
+/// Core incremental batch orchestrator, parameterized over `PositionEvaluator` and async game loader
+/// so it can be exercised end-to-end in unit tests as well as production Tauri commands without
+/// blocking Tokio async workers on DuckDB I/O.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_batch_with_evaluator<E, L, P>(
+pub async fn run_batch_with_evaluator<E, L, LFut, P>(
     source_db_key: &str,
     player_name: &str,
     engine_name: &str,
@@ -523,11 +831,13 @@ pub async fn run_batch_with_evaluator<E, L, P>(
     coach_db_path: &Path,
     evaluator: &mut E,
     cancel: &AtomicBool,
+    cancel_notify: &Notify,
     mut on_progress: P,
 ) -> Result<CoachBatchSummary, Error>
 where
     E: PositionEvaluator,
-    L: FnMut(i32) -> Result<Option<CoachGameRecord>, Error>,
+    L: FnMut(i32) -> LFut,
+    LFut: Future<Output = Result<Option<CoachGameRecord>, Error>>,
     P: FnMut(CoachBatchProgress),
 {
     let start = Instant::now();
@@ -535,9 +845,17 @@ where
     let already_analyzed = if force_reanalyze {
         Default::default()
     } else {
-        coach_state.with_store(coach_db_path, |store| {
-            store.analyzed_game_ids(source_db_key, player_name)
-        })?
+        let state_clone = coach_state.clone();
+        let db_path_buf = coach_db_path.to_path_buf();
+        let src_key = source_db_key.to_string();
+        let player = player_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            state_clone.with_store(&db_path_buf, |store| {
+                store.analyzed_game_ids(&src_key, &player)
+            })
+        })
+        .await
+        .map_err(|err| std::io::Error::other(err.to_string()))??
     };
 
     let mut skipped_games = 0u32;
@@ -559,6 +877,7 @@ where
     let mut failed_games = 0u32;
     let mut moments_recorded = 0u32;
     let mut cancelled = false;
+    let mut last_progress_emit = Instant::now() - PROGRESS_THROTTLE_INTERVAL;
 
     on_progress(CoachBatchProgress {
         completed_games: 0,
@@ -576,7 +895,7 @@ where
             break;
         }
 
-        let game = match load_game(game_id) {
+        let game = match load_game(game_id).await {
             Ok(Some(game)) => game,
             Ok(None) => {
                 failed_games += 1;
@@ -589,7 +908,11 @@ where
             }
         };
 
-        if let Err(err) = evaluator.new_game().await {
+        if let Err(err) = evaluator.new_game(cancel, cancel_notify).await {
+            if matches!(err, Error::AnalysisCancelled) {
+                cancelled = true;
+                break;
+            }
             warn!("Coach batch failed to reset engine before game {game_id}: {err}");
             failed_games += 1;
             if matches!(err, Error::EngineDisconnected) {
@@ -608,16 +931,24 @@ where
             go_mode,
             evaluator,
             cancel,
+            cancel_notify,
             |current_ply, total_plies| {
-                on_progress(CoachBatchProgress {
-                    completed_games: completed_so_far,
-                    total_games,
-                    skipped_games,
-                    current_game_id: Some(game_id),
-                    current_ply,
-                    total_plies,
-                    moments_found: moments_so_far,
-                });
+                let now = Instant::now();
+                if current_ply == 1
+                    || current_ply == total_plies
+                    || now.duration_since(last_progress_emit) >= PROGRESS_THROTTLE_INTERVAL
+                {
+                    last_progress_emit = now;
+                    on_progress(CoachBatchProgress {
+                        completed_games: completed_so_far,
+                        total_games,
+                        skipped_games,
+                        current_game_id: Some(game_id),
+                        current_ply,
+                        total_plies,
+                        moments_found: moments_so_far,
+                    });
+                }
             },
         )
         .await;
@@ -625,20 +956,36 @@ where
         match analysis_res {
             Ok((game_record, moments)) => {
                 let found = moments.len() as u32;
-                coach_state.with_store(coach_db_path, |store| {
-                    store.save_game_analysis(&game_record, &moments)
-                })?;
-                analyzed_games += 1;
-                moments_recorded += found;
-                on_progress(CoachBatchProgress {
-                    completed_games: analyzed_games,
-                    total_games,
-                    skipped_games,
-                    current_game_id: Some(game_id),
-                    current_ply: game.moves.len() as u32,
-                    total_plies: game.moves.len() as u32,
-                    moments_found: moments_recorded,
-                });
+                let state_clone = coach_state.clone();
+                let db_path_buf = coach_db_path.to_path_buf();
+                let save_res = tokio::task::spawn_blocking(move || {
+                    state_clone.with_store(&db_path_buf, |store| {
+                        store.save_game_analysis(&game_record, &moments)
+                    })
+                })
+                .await
+                .map_err(|err| Error::Io(Box::new(std::io::Error::other(err.to_string()))));
+
+                match save_res {
+                    Ok(Ok(())) => {
+                        analyzed_games += 1;
+                        moments_recorded += found;
+                        last_progress_emit = Instant::now();
+                        on_progress(CoachBatchProgress {
+                            completed_games: analyzed_games,
+                            total_games,
+                            skipped_games,
+                            current_game_id: Some(game_id),
+                            current_ply: game.moves.len() as u32,
+                            total_plies: game.moves.len() as u32,
+                            moments_found: moments_recorded,
+                        });
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        let _ = evaluator.shutdown().await;
+                        return Err(err);
+                    }
+                }
             }
             Err(Error::AnalysisCancelled) => {
                 cancelled = true;
@@ -654,7 +1001,18 @@ where
         }
     }
 
+    // Always terminate & reap the engine subprocess immediately on completion or cancellation.
     let _ = evaluator.shutdown().await;
+
+    // Flush DuckDB WAL & compact memory buffers if any game was written.
+    if analyzed_games > 0 {
+        let state_clone = coach_state.clone();
+        let db_path_buf = coach_db_path.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = state_clone.with_store(&db_path_buf, |store| store.checkpoint());
+        })
+        .await;
+    }
 
     Ok(CoachBatchSummary {
         analyzed_games,
@@ -675,6 +1033,7 @@ pub async fn run_batch_analysis(
 ) -> Result<CoachBatchSummary, Error> {
     let guard = state.coach.try_start_batch()?;
     let cancel = guard.cancel_flag();
+    let cancel_notify = guard.cancel_notify();
 
     let source_db_key = request.source_db.to_string_lossy().into_owned();
     let db_pool = get_duckdb_pool(state, &request.source_db)?;
@@ -693,9 +1052,16 @@ pub async fn run_batch_analysis(
         UciPositionEvaluator::spawn(request.engine_path.clone(), &request.engine_options, multipv)
             .await?;
 
-    let load_game = |game_id: i32| -> Result<Option<CoachGameRecord>, Error> {
-        let conn = db_pool.get()?;
-        read_game_by_id(&conn, game_id)
+    let load_game = move |game_id: i32| {
+        let pool = db_pool.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let conn = pool.get()?;
+                read_game_by_id(&conn, game_id)
+            })
+            .await
+            .map_err(|err| Error::Io(Box::new(std::io::Error::other(err.to_string()))))?
+        }
     };
 
     run_batch_with_evaluator(
@@ -711,6 +1077,7 @@ pub async fn run_batch_analysis(
         &coach_db_path,
         &mut evaluator,
         &cancel,
+        &cancel_notify,
         &mut on_progress,
     )
     .await
@@ -729,12 +1096,12 @@ mod tests {
     const INIT_EN_CROISSANT_DB_SQL: &str = include_str!("../db/init-database.sql");
 
     struct MockEvaluator {
-        /// Map from ply count (`uci_moves.len()`) -> (white_pov_cp, best_uci, best_san, depth)
+        /// Map from ply count -> (white_pov_cp, best_uci, best_san, depth)
         by_ply: HashMap<usize, (i32, Vec<String>, Vec<String>, u32)>,
         evaluated_plies: Vec<usize>,
         new_game_calls: usize,
         shutdown_calls: usize,
-        cancel_after_evals: Option<(usize, Arc<AtomicBool>)>,
+        cancel_after_evals: Option<(usize, Arc<AtomicBool>, Arc<Notify>)>,
     }
 
     impl MockEvaluator {
@@ -750,23 +1117,30 @@ mod tests {
     }
 
     impl PositionEvaluator for MockEvaluator {
-        async fn new_game(&mut self) -> Result<(), Error> {
+        async fn new_game(
+            &mut self,
+            _cancel: &AtomicBool,
+            _cancel_notify: &Notify,
+        ) -> Result<(), Error> {
             self.new_game_calls += 1;
             Ok(())
         }
 
         async fn evaluate(
             &mut self,
-            _initial_fen: &str,
-            uci_moves: &[String],
+            _current_fen: &str,
+            _pos: &Chess,
+            ply: usize,
             _go_mode: &GoMode,
+            _cancel: &AtomicBool,
+            _cancel_notify: &Notify,
         ) -> Result<EvaluatedPosition, Error> {
-            let ply = uci_moves.len();
             self.evaluated_plies.push(ply);
 
-            if let Some((threshold, flag)) = &self.cancel_after_evals {
+            if let Some((threshold, flag, notify)) = &self.cancel_after_evals {
                 if self.evaluated_plies.len() >= *threshold {
                     flag.store(true, Ordering::SeqCst);
+                    notify.notify_waiters();
                 }
             }
 
@@ -800,6 +1174,48 @@ mod tests {
         }
     }
 
+    /// Evaluator that stalls forever on `evaluate` until `cancel_notify` fires, verifying
+    /// preemptive mid-position cancellation completes immediately without waiting for `bestmove`.
+    struct StallingEvaluator {
+        shutdown_calls: usize,
+    }
+
+    impl PositionEvaluator for StallingEvaluator {
+        async fn new_game(
+            &mut self,
+            _cancel: &AtomicBool,
+            _cancel_notify: &Notify,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn evaluate(
+            &mut self,
+            _current_fen: &str,
+            _pos: &Chess,
+            _ply: usize,
+            _go_mode: &GoMode,
+            cancel: &AtomicBool,
+            cancel_notify: &Notify,
+        ) -> Result<EvaluatedPosition, Error> {
+            let notified = cancel_notify.notified();
+            tokio::pin!(notified);
+            if cancel.load(Ordering::SeqCst) {
+                return Err(Error::AnalysisCancelled);
+            }
+            tokio::select! {
+                biased;
+                _ = &mut notified => Err(Error::AnalysisCancelled),
+                _ = tokio::time::sleep(Duration::from_secs(30)) => Ok(EvaluatedPosition::default()),
+            }
+        }
+
+        async fn shutdown(&mut self) -> Result<(), Error> {
+            self.shutdown_calls += 1;
+            Ok(())
+        }
+    }
+
     fn encode_annotated_game(sans: &[&str], clocks: &[&str]) -> (Vec<u8>, Option<Vec<u8>>) {
         let mut encoder = Encoder::new_with_initial_fen(CompressionLevel::Low, None).unwrap();
         let mut annotations = Annotations::default();
@@ -815,6 +1231,131 @@ mod tests {
         }
 
         (encoder.finish().into_bytes(), annotations.encode())
+    }
+
+    #[test]
+    fn clamp_batch_engine_options_bounds_hash_and_threads_safely() {
+        let opts = vec![
+            EngineOption {
+                name: "Hash".to_string(),
+                value: "4096".to_string(),
+            },
+            EngineOption {
+                name: "Threads".to_string(),
+                value: "16".to_string(),
+            },
+            EngineOption {
+                name: "MultiPV".to_string(),
+                value: "4".to_string(),
+            },
+            EngineOption {
+                name: "SyzygyPath".to_string(),
+                value: "/tb".to_string(),
+            },
+        ];
+
+        let clamped = clamp_batch_engine_options(&opts, 8);
+        assert!(clamped.iter().any(|o| o.name == "Hash" && o.value == "128"));
+        assert!(clamped.iter().any(|o| o.name == "Threads" && o.value == "4"));
+        assert!(clamped.iter().any(|o| o.name == "SyzygyPath" && o.value == "/tb"));
+        assert!(!clamped.iter().any(|o| o.name == "MultiPV"));
+
+        let defaults = clamp_batch_engine_options(&[], 12);
+        assert!(defaults.iter().any(|o| o.name == "Hash" && o.value == "64"));
+        assert!(defaults.iter().any(|o| o.name == "Threads" && o.value == "4"));
+    }
+
+    #[test]
+    fn finalize_raw_uci_line_inverts_score_for_black_and_formats_san() {
+        let fen: Fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+            .parse()
+            .unwrap();
+        let pos = Chess::from_setup(fen.into_setup(), CastlingMode::Standard).unwrap();
+
+        let raw = RawUciLine {
+            multipv: 1,
+            depth: 14,
+            nodes: 12_345,
+            nps: 500_000,
+            score: Score {
+                value: ScoreValue::Cp(45), // +45 for side-to-move (Black) => -45 White POV
+                wdl: None,
+                lower_bound: None,
+                upper_bound: None,
+            },
+            pv_uci: vec!["c7c5".into(), "g1f3".into()],
+        };
+
+        let bm = finalize_raw_uci_line(raw, &pos).unwrap();
+        assert_eq!(bm.san_moves, vec!["c5", "Nf3"]);
+        assert_eq!(bm.uci_moves, vec!["c7c5", "g1f3"]);
+        assert_eq!(bm.score.value, ScoreValue::Cp(-45));
+    }
+
+    #[tokio::test]
+    async fn preemptive_cancel_interrupts_in_flight_evaluation_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let coach_db = dir.path().join("coach.duckdb");
+        let source_conn = Connection::open_in_memory().unwrap();
+        source_conn.execute_batch(INIT_EN_CROISSANT_DB_SQL).unwrap();
+
+        let (mv, ann) = encode_annotated_game(&["e4", "e5"], &[]);
+        source_conn
+            .execute(
+                "INSERT INTO games (event, white, black, result, ply_count, utc_timestamp, movedata, annotations)
+                 VALUES ('Game 1', 'Valentin', 'Opp', '1-0', 2, TIMESTAMP '2026-12-20 10:00:00', ?, ?)",
+                params![mv, ann],
+            )
+            .unwrap();
+
+        let coach_state = CoachState::default();
+        let guard = coach_state.try_start_batch().unwrap();
+        let cancel = guard.cancel_flag();
+        let cancel_notify = guard.cancel_notify();
+
+        let state_for_cancel = coach_state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(state_for_cancel.is_batch_running());
+            assert!(state_for_cancel.cancel_batch());
+        });
+
+        let mut evaluator = StallingEvaluator { shutdown_calls: 0 };
+        let all_ids = list_player_game_ids(&source_conn, "Valentin").unwrap();
+        let game = read_game_by_id(&source_conn, all_ids[0]).unwrap();
+
+        let t0 = Instant::now();
+        let summary = run_batch_with_evaluator(
+            "preempt.duckdb",
+            "Valentin",
+            "MockSlow",
+            &GoMode::Depth(20),
+            None,
+            false,
+            all_ids,
+            move |_id| {
+                let g = game.clone();
+                async move { Ok(g) }
+            },
+            &coach_state,
+            &coach_db,
+            &mut evaluator,
+            &cancel,
+            &cancel_notify,
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert!(summary.cancelled);
+        assert_eq!(evaluator.shutdown_calls, 1);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "Preemptive cancel took too long: {:?}",
+            t0.elapsed()
+        );
+        drop(guard);
+        assert!(!coach_state.is_batch_running());
     }
 
     #[tokio::test]
@@ -864,12 +1405,9 @@ mod tests {
         let source_key = "valentin_lichess.duckdb";
         let coach_state = CoachState::default();
         let cancel = AtomicBool::new(false);
+        let cancel_notify = Notify::new();
         let go_mode = GoMode::Depth(16);
 
-        // White's moves:
-        //   ply 1 (idx 0->1): +20 -> +20 (good)
-        //   ply 3 (idx 2->3): +20 -> -90 (mistake: WC 51.8 -> 41.8, loss ~10.07 -> mistake)
-        //   ply 5 (idx 4->5): +100 -> -300 (blunder: WC 59.1 -> 24.9, loss ~34.2 -> blunder)
         let mut mock_scores = HashMap::new();
         mock_scores.insert(0, (20, vec!["e2e4".into()], vec!["e4".into()], 16));
         mock_scores.insert(1, (20, vec!["e7e5".into()], vec!["e5".into()], 16));
@@ -889,6 +1427,10 @@ mod tests {
 
         let mut evaluator = MockEvaluator::new(mock_scores.clone());
         let all_ids = list_player_game_ids(&source_conn, "Valentin").unwrap();
+        let cached_games: HashMap<i32, CoachGameRecord> = all_ids
+            .iter()
+            .filter_map(|&id| read_game_by_id(&source_conn, id).ok().flatten().map(|g| (id, g)))
+            .collect();
         let mut progress_events = Vec::new();
 
         // --- Pass 1: fresh incremental analysis ---
@@ -900,11 +1442,15 @@ mod tests {
             None,
             false,
             all_ids.clone(),
-            |id| read_game_by_id(&source_conn, id),
+            |id| {
+                let g = cached_games.get(&id).cloned();
+                async move { Ok(g) }
+            },
             &coach_state,
             &coach_db,
             &mut evaluator,
             &cancel,
+            &cancel_notify,
             |p| progress_events.push(p),
         )
         .await
@@ -917,11 +1463,9 @@ mod tests {
         assert!(!summary1.cancelled);
         assert_eq!(evaluator.new_game_calls, 1);
         assert_eq!(evaluator.shutdown_calls, 1);
-        // Verify reversed evaluation order (ply 6 down to 0)
         assert_eq!(evaluator.evaluated_plies, vec![6, 5, 4, 3, 2, 1, 0]);
         assert!(!progress_events.is_empty());
 
-        // Inspect persisted rows in coach.duckdb directly
         let check_conn = Connection::open(&coach_db).unwrap();
         let (time_class, blunders, mistakes, depth, opening_eco, opening_name): (
             String,
@@ -991,7 +1535,6 @@ mod tests {
         assert_eq!(eval_b, 100);
         assert_eq!(eval_a, -300);
         assert_eq!(severity, "blunder");
-        // White ply 3 clock was 175s, ply 5 clock was 165s, inc = +2s -> 12.0s
         assert!((move_time.unwrap() - 12.0).abs() < 1e-6);
         assert_eq!(tags, "[]");
         drop(check_conn);
@@ -1006,11 +1549,15 @@ mod tests {
             None,
             false,
             all_ids.clone(),
-            |id| read_game_by_id(&source_conn, id),
+            |id| {
+                let g = cached_games.get(&id).cloned();
+                async move { Ok(g) }
+            },
             &coach_state,
             &coach_db,
             &mut evaluator2,
             &cancel,
+            &cancel_notify,
             |_| {},
         )
         .await
@@ -1024,17 +1571,8 @@ mod tests {
 
         // --- Pass 3: force_reanalyze atomically replaces old game & moments ---
         let mut revised_scores = mock_scores;
-        // Remove the mistake at ply 3 and increase depth to 22
         revised_scores.insert(3, (15, vec!["b8c6".into()], vec!["Nc6".into()], 22));
-        revised_scores.insert(
-            4,
-            (
-                100,
-                vec!["f1b5".into()],
-                vec!["Bb5".into()],
-                22,
-            ),
-        );
+        revised_scores.insert(4, (100, vec!["f1b5".into()], vec!["Bb5".into()], 22));
         let mut evaluator3 = MockEvaluator::new(revised_scores);
         let summary3 = run_batch_with_evaluator(
             source_key,
@@ -1044,11 +1582,15 @@ mod tests {
             None,
             true,
             all_ids,
-            |id| read_game_by_id(&source_conn, id),
+            |id| {
+                let g = cached_games.get(&id).cloned();
+                async move { Ok(g) }
+            },
             &coach_state,
             &coach_db,
             &mut evaluator3,
             &cancel,
+            &cancel_notify,
             |_| {},
         )
         .await
@@ -1095,11 +1637,16 @@ mod tests {
 
         let coach_state = CoachState::default();
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
         let mut evaluator = MockEvaluator::new(HashMap::new());
-        // Game 1 has 3 positions (plies 2, 1, 0). Cancel on eval #4 (start of game 2).
-        evaluator.cancel_after_evals = Some((4, cancel.clone()));
+        evaluator.cancel_after_evals = Some((4, cancel.clone(), cancel_notify.clone()));
 
         let all_ids = list_player_game_ids(&source_conn, "Valentin").unwrap();
+        let cached_games: HashMap<i32, CoachGameRecord> = all_ids
+            .iter()
+            .filter_map(|&id| read_game_by_id(&source_conn, id).ok().flatten().map(|g| (id, g)))
+            .collect();
+
         let summary = run_batch_with_evaluator(
             "cancel_test.duckdb",
             "Valentin",
@@ -1108,11 +1655,15 @@ mod tests {
             None,
             false,
             all_ids,
-            |id| read_game_by_id(&source_conn, id),
+            |id| {
+                let g = cached_games.get(&id).cloned();
+                async move { Ok(g) }
+            },
             &coach_state,
             &coach_db,
             &mut evaluator,
             &cancel,
+            &cancel_notify,
             |_| {},
         )
         .await

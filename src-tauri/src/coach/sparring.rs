@@ -872,6 +872,7 @@ struct UciSparringOpponent {
 impl UciSparringOpponent {
     async fn spawn(path: PathBuf, options: &[EngineOption]) -> Result<Self, Error> {
         let mut base = BaseEngine::spawn(path).await?;
+        base.disable_logging();
         base.init_uci().await?;
         for opt in options {
             if opt.name.trim().is_empty() {
@@ -917,7 +918,7 @@ impl SparringOpponent for UciSparringOpponent {
 
     fn shutdown<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            let _ = self.base.quit().await;
+            self.base.terminate().await;
         })
     }
 }
@@ -930,6 +931,7 @@ struct UciPositionEvaluator {
 impl UciPositionEvaluator {
     async fn spawn(path: PathBuf, options: &[EngineOption]) -> Result<Self, Error> {
         let mut base = BaseEngine::spawn(path).await?;
+        base.disable_logging();
         base.init_uci().await?;
         for opt in options {
             if opt.name.trim().is_empty() || opt.name.eq_ignore_ascii_case("multipv") {
@@ -1020,7 +1022,7 @@ impl PositionEvaluator for UciPositionEvaluator {
 
     fn shutdown<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            let _ = self.base.quit().await;
+            self.base.terminate().await;
         })
     }
 }

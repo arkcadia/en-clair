@@ -55,6 +55,7 @@ interface CoachBatchPanelProps {
   selectedDb: string | null;
   onSelectedDbChange: (dbPath: string | null) => void;
   onRefreshDatabases: () => void;
+  onStatusRefresh: () => void;
   onAnalysisFinished: (playerName: string, sourceDb: string | null) => void;
 }
 
@@ -84,6 +85,7 @@ export function CoachBatchPanel({
   selectedDb,
   onSelectedDbChange,
   onRefreshDatabases,
+  onStatusRefresh,
   onAnalysisFinished,
 }: CoachBatchPanelProps) {
   const navigate = useNavigate();
@@ -151,6 +153,10 @@ export function CoachBatchPanel({
     selectedDb && debouncedPlayer ? ["coach-preview", selectedDb, debouncedPlayer] : null,
     async ([, dbPath, player]) =>
       unwrap(await commands.coachPreviewSourceGames(dbPath, player, 10)),
+    {
+      revalidateOnFocus: false,
+      revalidateOnReconnect: false,
+    },
   );
 
   const previewError = previewErr
@@ -239,6 +245,9 @@ export function CoachBatchPanel({
     }
   };
 
+  const isBackendRunning = Boolean(status?.batch_running);
+  const isRunning = running || isBackendRunning;
+
   const handleCancelBatch = async () => {
     setCancelling(true);
     try {
@@ -246,8 +255,13 @@ export function CoachBatchPanel({
       if (res.status === "error") {
         setErrorMessage(res.error);
       }
+      onStatusRefresh();
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!running) {
+        setCancelling(false);
+      }
     }
   };
 
@@ -274,7 +288,7 @@ export function CoachBatchPanel({
   };
 
   const canStart =
-    !running &&
+    !isRunning &&
     Boolean(selectedDb) &&
     Boolean(playerName.trim()) &&
     Boolean(selectedEngine);
@@ -307,7 +321,7 @@ export function CoachBatchPanel({
                 </Badge>
               </Group>
             )}
-            {running && (
+            {isRunning && (
               <Badge color="teal" variant="filled" size="sm">
                 Analyse en cours
               </Badge>
@@ -323,7 +337,7 @@ export function CoachBatchPanel({
           </Button>
         </Group>
 
-        <Collapse expanded={opened || running}>
+        <Collapse expanded={opened || isRunning}>
           <Stack gap="md" pt="xs">
             {localEngines.length === 0 && (
               <Alert
@@ -379,7 +393,7 @@ export function CoachBatchPanel({
                 data={dbSelectData}
                 value={selectedDb}
                 onChange={onSelectedDbChange}
-                disabled={running || databases.length === 0}
+                disabled={isRunning || databases.length === 0}
                 searchable
                 rightSection={
                   <Button
@@ -403,7 +417,7 @@ export function CoachBatchPanel({
                 data={playerSuggestions}
                 value={playerName}
                 onChange={onPlayerNameChange}
-                disabled={running}
+                disabled={isRunning}
               />
 
               <Select
@@ -412,7 +426,7 @@ export function CoachBatchPanel({
                 data={engineSelectData}
                 value={activeEngineId}
                 onChange={setSelectedEngineId}
-                disabled={running || localEngines.length === 0}
+                disabled={isRunning || localEngines.length === 0}
               />
             </SimpleGrid>
 
@@ -473,7 +487,7 @@ export function CoachBatchPanel({
                   size="xs"
                   value={searchMode}
                   onChange={(v) => setSearchMode(v as SearchModeKind)}
-                  disabled={running}
+                  disabled={isRunning}
                   data={[
                     { label: "Profondeur", value: "Depth" },
                     { label: "Temps (ms)", value: "Time" },
@@ -489,7 +503,7 @@ export function CoachBatchPanel({
                   step={1}
                   value={depth}
                   onChange={(v) => setDepth(typeof v === "number" ? v : 14)}
-                  disabled={running}
+                  disabled={isRunning}
                 />
               ) : (
                 <NumberInput
@@ -499,7 +513,7 @@ export function CoachBatchPanel({
                   step={100}
                   value={timeMs}
                   onChange={(v) => setTimeMs(typeof v === "number" ? v : 500)}
-                  disabled={running}
+                  disabled={isRunning}
                 />
               )}
 
@@ -507,7 +521,7 @@ export function CoachBatchPanel({
                 label="Nombre max de parties"
                 value={maxGames}
                 onChange={(v) => setMaxGames(v ?? "50")}
-                disabled={running}
+                disabled={isRunning}
                 data={[
                   { value: "20", label: "20 parties" },
                   { value: "50", label: "50 parties" },
@@ -520,14 +534,14 @@ export function CoachBatchPanel({
                 label="Forcer la réanalyse"
                 checked={forceReanalyze}
                 onChange={(e) => setForceReanalyze(e.currentTarget.checked)}
-                disabled={running}
+                disabled={isRunning}
                 pb={6}
               />
             </SimpleGrid>
 
             <Group justify="space-between" align="center" wrap="wrap" gap="sm">
               <Group gap="sm">
-                {!running ? (
+                {!isRunning ? (
                   <Button
                     leftSection={<IconPlayerPlay size={16} />}
                     onClick={() => void handleRunBatch()}
@@ -552,7 +566,7 @@ export function CoachBatchPanel({
                   leftSection={<IconTags size={16} />}
                   onClick={() => void handleReclassify()}
                   loading={reclassifying}
-                  disabled={running || (status?.critical_moments_count ?? 0) === 0}
+                  disabled={isRunning || (status?.critical_moments_count ?? 0) === 0}
                 >
                   Reclassifier les tags
                 </Button>
@@ -560,44 +574,54 @@ export function CoachBatchPanel({
 
               {status && (
                 <Text size="xs" c="dimmed">
-                  Base Coach v{status.schema_version}
+                  Base Coach v{status.schema_version} · Batch plafonné (Hash ≤ 128 Mo, Threads ≤
+                  50 % CPU)
                 </Text>
               )}
             </Group>
 
             {/* Real-time progress */}
-            {running && (
+            {isRunning && (
               <Paper withBorder p="sm" radius="sm">
                 <Stack gap="xs">
-                  <Group justify="space-between">
-                    <Text size="xs" fw={600}>
-                      Parties : {progress?.completed_games ?? 0} / {progress?.total_games ?? 0}
-                      {progress && progress.skipped_games > 0
-                        ? ` (${progress.skipped_games} déjà analysées)`
-                        : ""}
-                    </Text>
+                  {isBackendRunning && !running ? (
                     <Text size="xs" c="dimmed">
-                      {progress?.moments_found ?? 0} moment
-                      {(progress?.moments_found ?? 0) > 1 ? "s" : ""} critique
-                      {(progress?.moments_found ?? 0) > 1 ? "s" : ""} détecté
-                      {(progress?.moments_found ?? 0) > 1 ? "s" : ""}
+                      Une analyse batch tourne actuellement en arrière-plan. Cliquez sur « Annuler »
+                      pour stopper immédiatement le moteur.
                     </Text>
-                  </Group>
-                  <Progress value={gameProgressPct} animated size="sm" />
-
-                  {progress && progress.current_game_id !== null && (
-                    <Stack gap={4}>
+                  ) : (
+                    <>
                       <Group justify="space-between">
-                        <Text size="xs" c="dimmed">
-                          Partie #{progress.current_game_id} — position {progress.current_ply} /{" "}
-                          {progress.total_plies}
+                        <Text size="xs" fw={600}>
+                          Parties : {progress?.completed_games ?? 0} / {progress?.total_games ?? 0}
+                          {progress && progress.skipped_games > 0
+                            ? ` (${progress.skipped_games} déjà analysées)`
+                            : ""}
                         </Text>
                         <Text size="xs" c="dimmed">
-                          {plyProgressPct}%
+                          {progress?.moments_found ?? 0} moment
+                          {(progress?.moments_found ?? 0) > 1 ? "s" : ""} critique
+                          {(progress?.moments_found ?? 0) > 1 ? "s" : ""} détecté
+                          {(progress?.moments_found ?? 0) > 1 ? "s" : ""}
                         </Text>
                       </Group>
-                      <Progress value={plyProgressPct} color="teal" size="xs" />
-                    </Stack>
+                      <Progress value={gameProgressPct} animated size="sm" />
+
+                      {progress && progress.current_game_id !== null && (
+                        <Stack gap={4}>
+                          <Group justify="space-between">
+                            <Text size="xs" c="dimmed">
+                              Partie #{progress.current_game_id} — position {progress.current_ply} /{" "}
+                              {progress.total_plies}
+                            </Text>
+                            <Text size="xs" c="dimmed">
+                              {plyProgressPct}%
+                            </Text>
+                          </Group>
+                          <Progress value={plyProgressPct} color="teal" size="xs" />
+                        </Stack>
+                      )}
+                    </>
                   )}
                 </Stack>
               </Paper>

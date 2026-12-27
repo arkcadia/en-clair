@@ -133,9 +133,18 @@ export default function CoachPage() {
     }
   }, [selectedDb]);
 
-  const { data: status = null, error: statusErr } = useSWR(
+  const {
+    data: status = null,
+    error: statusErr,
+    mutate: mutateStatus,
+  } = useSWR(
     ["coach-status", refreshNonce],
     async () => unwrap(await commands.coachGetStatus()),
+    {
+      revalidateOnFocus: false,
+      revalidateOnReconnect: false,
+      refreshInterval: (data) => (data?.batch_running ? 2000 : 0),
+    },
   );
   const statusError = statusErr
     ? statusErr instanceof Error
@@ -150,7 +159,7 @@ export default function CoachPage() {
     error: reportErr,
     isLoading: reportLoading,
   } = useSWR(
-    debouncedPlayer
+    debouncedPlayer && !status?.batch_running
       ? [
           "coach-diagnostic",
           debouncedPlayer,
@@ -171,6 +180,10 @@ export default function CoachPage() {
           last_n_games: diagnosticFilters.lastNGames,
         }),
       ),
+    {
+      revalidateOnFocus: false,
+      revalidateOnReconnect: false,
+    },
   );
   const reportError = reportErr
     ? reportErr instanceof Error
@@ -184,6 +197,10 @@ export default function CoachPage() {
       : null,
     async ([, dbPath, player]) =>
       unwrap(await commands.coachPreviewSourceGames(dbPath, player, 10)),
+    {
+      revalidateOnFocus: false,
+      revalidateOnReconnect: false,
+    },
   );
 
   const recentPlayerElo = useMemo(
@@ -192,7 +209,7 @@ export default function CoachPage() {
   );
 
   const { data: srsSummary, mutate: mutateSrsSummary } = useSWR(
-    debouncedPlayer
+    debouncedPlayer && !status?.batch_running
       ? ["coach-srs-due-badge", debouncedPlayer, diagnosticFilters.sourceDb, refreshNonce]
       : null,
     async () =>
@@ -204,6 +221,11 @@ export default function CoachPage() {
           include_new: true,
         }),
       ),
+    {
+      revalidateOnFocus: false,
+      revalidateOnReconnect: false,
+      dedupingInterval: 15000,
+    },
   );
   const srsDueNow = srsSummary?.stats.due_now ?? 0;
 
@@ -288,6 +310,7 @@ export default function CoachPage() {
           selectedDb={selectedDb}
           onSelectedDbChange={setSelectedDbInput}
           onRefreshDatabases={() => void mutateDatabases()}
+          onStatusRefresh={() => void mutateStatus()}
           onAnalysisFinished={handleAnalysisFinished}
         />
 

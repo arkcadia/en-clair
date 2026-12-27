@@ -121,3 +121,9 @@ CREATE TABLE IF NOT EXISTS sparring_sessions (
     started_at TIMESTAMP,
     finished_at TIMESTAMP
 );
+
+CREATE INDEX IF NOT EXISTS idx_analyzed_games_player_db
+    ON analyzed_games (player_name, source_db);
+
+CREATE INDEX IF NOT EXISTS idx_critical_moments_player_game
+    ON critical_moments (player_name, source_db, source_game_id);

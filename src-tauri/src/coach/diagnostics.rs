@@ -403,6 +403,23 @@ fn load_moments_for_games(
         bind_values.push(Value::Text(source_db.to_string()));
     }
 
+    // Push game ID filtering down into SQL whenever the selected window is reasonably sized
+    // so DuckDB avoids scanning & materializing the player's entire historical moments table.
+    let mut unique_game_ids: Vec<i32> = selected_games
+        .iter()
+        .map(|g| g.source_game_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    unique_game_ids.sort_unstable();
+    if !unique_game_ids.is_empty() && unique_game_ids.len() <= 500 {
+        let placeholders = vec!["?"; unique_game_ids.len()].join(", ");
+        clauses.push(format!("source_game_id IN ({placeholders})"));
+        for gid in unique_game_ids {
+            bind_values.push(Value::Int(gid));
+        }
+    }
+
     let sql = format!(
         "SELECT
             id, source_db, source_game_id, player_name, ply,
