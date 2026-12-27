@@ -122,6 +122,18 @@ CREATE TABLE IF NOT EXISTS sparring_sessions (
     finished_at TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS game_reviews (
+    review_key VARCHAR PRIMARY KEY,
+    engine_name VARCHAR,
+    analysis_depth INTEGER,
+    white_elo INTEGER,
+    black_elo INTEGER,
+    language VARCHAR,
+    tone VARCHAR,
+    review_json VARCHAR,
+    created_at TIMESTAMP
+);
+
 CREATE INDEX IF NOT EXISTS idx_analyzed_games_player_db
     ON analyzed_games (player_name, source_db);
 

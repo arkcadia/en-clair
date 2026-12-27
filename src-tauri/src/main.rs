@@ -217,7 +217,11 @@ fn main() {
             coach::coach_submit_sparring_move,
             coach::coach_takeback_sparring_move,
             coach::coach_finish_sparring_session,
-            coach::coach_list_sparring_sessions
+            coach::coach_list_sparring_sessions,
+            coach::coach_run_game_review,
+            coach::coach_cancel_game_review,
+            coach::coach_get_cached_game_review,
+            coach::coach_check_review_retry_move
         ))
         .events(tauri_specta::collect_events!(
             BestMovesPayload,

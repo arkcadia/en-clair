@@ -178,6 +178,10 @@ pub struct ConceptExtractInput {
     #[serde(default)]
     pub best_pv_uci: Vec<String>,
     #[serde(default)]
+    pub refutation_pv_uci: Vec<String>,
+    #[serde(default)]
+    pub null_move_threat_uci: Vec<String>,
+    #[serde(default)]
     #[specta(optional)]
     pub eval_before_cp: Option<i32>,
     #[serde(default)]
@@ -235,6 +239,10 @@ pub struct MoveComparisonConcepts {
     pub after_played: Option<PositionFacts>,
     pub after_best: Option<PositionFacts>,
     pub pv_outcome: Option<PvOutcomeFacts>,
+    #[serde(default)]
+    pub refutation_outcome: Option<PvOutcomeFacts>,
+    #[serde(default)]
+    pub threat_outcome: Option<PvOutcomeFacts>,
     pub deltas: Vec<ConceptDelta>,
     pub socratic_hints: Vec<SocraticHint>,
 }
@@ -1963,8 +1971,21 @@ fn build_socratic_hints(
     hints
 }
 
+fn build_null_move_position(pos_before: &Chess, castling_mode: CastlingMode) -> Option<Chess> {
+    if pos_before.is_check() {
+        return None;
+    }
+    let mut setup = pos_before.to_setup(shakmaty::EnPassantMode::Legal);
+    setup.turn = !setup.turn;
+    setup.ep_square = None;
+    Chess::from_setup(setup, castling_mode)
+        .or_else(shakmaty::PositionError::ignore_too_much_material)
+        .ok()
+}
+
 /// Core symbolic concept extractor comparing `fen_before`, optional `played_uci`, optional
-/// `best_uci`, and `best_pv_uci` using 100% deterministic `shakmaty` analysis.
+/// `best_uci`, `best_pv_uci`, optional `refutation_pv_uci`, and optional `null_move_threat_uci`
+/// using 100% deterministic `shakmaty` analysis.
 pub fn extract_move_comparison(
     input: &ConceptExtractInput,
 ) -> Result<MoveComparisonConcepts, Error> {
@@ -1982,11 +2003,14 @@ pub fn extract_move_comparison(
     let played_san = played_move.map(|mv| SanPlus::from_move(pos_before.clone(), mv).to_string());
     let best_san = best_move.map(|mv| SanPlus::from_move(pos_before.clone(), mv).to_string());
 
-    let after_played = played_move.map(|mv| {
+    let after_played_pos = played_move.map(|mv| {
         let mut next = pos_before.clone();
         next.play_unchecked(mv);
-        extract_position_facts_from_chess(&next, castling_mode)
+        next
     });
+    let after_played = after_played_pos
+        .as_ref()
+        .map(|next| extract_position_facts_from_chess(next, castling_mode));
 
     let after_best = best_move.map(|mv| {
         let mut next = pos_before.clone();
@@ -1995,6 +2019,21 @@ pub fn extract_move_comparison(
     });
 
     let pv_outcome = simulate_pv(&pos_before, &input.best_pv_uci, input.best_uci.as_deref());
+
+    let refutation_outcome = if input.refutation_pv_uci.is_empty() {
+        None
+    } else {
+        after_played_pos
+            .as_ref()
+            .and_then(|next_pos| simulate_pv(next_pos, &input.refutation_pv_uci, None))
+    };
+
+    let threat_outcome = if input.null_move_threat_uci.is_empty() || pos_before.is_check() {
+        None
+    } else {
+        build_null_move_position(&pos_before, castling_mode)
+            .and_then(|null_pos| simulate_pv(&null_pos, &input.null_move_threat_uci, None))
+    };
 
     let deltas = compute_deltas(
         mover,
@@ -2031,6 +2070,8 @@ pub fn extract_move_comparison(
         after_played,
         after_best,
         pv_outcome,
+        refutation_outcome,
+        threat_outcome,
         deltas,
         socratic_hints,
     })
@@ -2192,6 +2233,7 @@ mod tests {
             eval_after_cp: Some(-290),
             win_chance_loss: Some(52.0),
             tactical_tags: vec!["hanging_piece".to_string(), "missed_tactic".to_string()],
+            ..ConceptExtractInput::default()
         };
 
         let result = extract_move_comparison(&input).expect("move comparison succeeds");
@@ -2280,6 +2322,7 @@ mod tests {
             eval_after_cp: Some(-350),
             win_chance_loss: Some(45.0),
             tactical_tags: vec!["prophylaxis_failure".to_string()],
+            ..ConceptExtractInput::default()
         };
 
         let result = extract_move_comparison(&input).expect("comparison succeeds");
@@ -2323,8 +2366,94 @@ mod tests {
         assert!(result.after_played.is_none());
         assert!(result.after_best.is_none());
         assert!(result.pv_outcome.is_none());
+        assert!(result.refutation_outcome.is_none());
+        assert!(result.threat_outcome.is_none());
         assert!((1..=2).contains(&result.socratic_hints.len()));
         assert!(result.socratic_hints[0].highlight_squares.is_empty());
         assert!(result.socratic_hints.iter().all(|h| h.arrows.is_empty()));
+    }
+
+    #[test]
+    fn simulates_refutation_pv_and_null_move_threat_cleanly() {
+        // White Qd2 is attacked by Black Rd8 (defended by Nf3), while Black Nb4 is undefended.
+        // Played Nh4 abandons d2; refutation Rxd2 Re8+ Kh7 wins a full queen (+9 for Black).
+        // Null-move threat from fen_before (Black to move) is Rxd2 Nxd2 (+4 for Black).
+        let input = ConceptExtractInput {
+            fen_before: "3r2k1/5pp1/5q1p/8/1n6/5N2/3Q1PPP/4R1K1 w - - 0 1".to_string(),
+            played_uci: Some("f3h4".to_string()),
+            best_uci: Some("d2b4".to_string()),
+            best_pv_uci: vec!["d2b4".to_string(), "f6d6".to_string()],
+            refutation_pv_uci: vec![
+                "d8d2".to_string(),
+                "e1e8".to_string(),
+                "g8h7".to_string(),
+            ],
+            null_move_threat_uci: vec!["d8d2".to_string(), "f3d2".to_string()],
+            eval_before_cp: Some(320),
+            eval_after_cp: Some(-850),
+            win_chance_loss: Some(68.0),
+            tactical_tags: vec!["hanging_piece".to_string()],
+        };
+
+        let result = extract_move_comparison(&input).expect("comparison succeeds");
+        assert_eq!(result.played_san.as_deref(), Some("Nh4"));
+        assert_eq!(result.best_san.as_deref(), Some("Qxb4"));
+
+        let refut = result
+            .refutation_outcome
+            .as_ref()
+            .expect("refutation_outcome populated");
+        assert_eq!(refut.pv_san, vec!["Rxd2", "Re8+", "Kh7"]);
+        assert_eq!(refut.material_delta_for_mover, 9);
+        assert!(!refut.ends_in_checkmate);
+        assert_eq!(refut.captures, vec!["Rxd2"]);
+        assert_eq!(refut.checks_count, 1);
+
+        let threat = result
+            .threat_outcome
+            .as_ref()
+            .expect("threat_outcome populated");
+        assert_eq!(threat.pv_san, vec!["Rxd2", "Nxd2"]);
+        assert_eq!(threat.material_delta_for_mover, 4);
+        assert!(!threat.ends_in_checkmate);
+        assert_eq!(threat.captures, vec!["Rxd2", "Nxd2"]);
+        assert_eq!(threat.checks_count, 0);
+    }
+
+    #[test]
+    fn null_move_threat_clears_ep_square_handles_mate_and_skips_when_in_check_or_illegal() {
+        // 1. Position with legal en-passant target `e6` and Black back-rank mate threat Ra1#.
+        let ep_mate_input = ConceptExtractInput {
+            fen_before: "r5k1/5ppp/8/3Pp3/8/8/5PPP/6K1 w - e6 0 1".to_string(),
+            null_move_threat_uci: vec!["a8a1".to_string()],
+            ..ConceptExtractInput::default()
+        };
+        let ep_res = extract_move_comparison(&ep_mate_input).expect("ep threat comparison");
+        let threat = ep_res.threat_outcome.as_ref().expect("mate threat");
+        assert_eq!(threat.pv_san, vec!["Ra1#"]);
+        assert!(threat.ends_in_checkmate);
+        assert_eq!(threat.checks_count, 1);
+
+        // 2. Position where side to move is in check -> threat_outcome must be None.
+        let in_check_input = ConceptExtractInput {
+            fen_before: "6k1/5ppp/8/8/8/8/4RPPP/3r2K1 w - - 0 1".to_string(),
+            played_uci: Some("e2e1".to_string()),
+            refutation_pv_uci: vec!["e8a1".to_string()], // illegal move from after_played
+            null_move_threat_uci: vec!["d1g1".to_string()],
+            ..ConceptExtractInput::default()
+        };
+        let check_res = extract_move_comparison(&in_check_input).expect("in-check comparison");
+        assert!(check_res.threat_outcome.is_none());
+        assert!(check_res.refutation_outcome.is_none());
+
+        // 3. Backward compatibility: legacy cached JSON missing new fields deserializes cleanly.
+        let mut json_val = serde_json::to_value(&ep_res).expect("serialize");
+        let obj = json_val.as_object_mut().expect("json object");
+        obj.remove("refutation_outcome");
+        obj.remove("threat_outcome");
+        let legacy: MoveComparisonConcepts =
+            serde_json::from_value(json_val).expect("legacy JSON deserializes");
+        assert!(legacy.refutation_outcome.is_none());
+        assert!(legacy.threat_outcome.is_none());
     }
 }

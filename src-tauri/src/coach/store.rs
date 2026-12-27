@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -24,6 +24,7 @@ use super::{
         DEFAULT_LLM_LANGUAGE, DEFAULT_LLM_MODEL, DEFAULT_LLM_PROVIDER, DEFAULT_LLM_TIMEOUT_SEC,
         DEFAULT_OLLAMA_BASE_URL, DEFAULT_OPENAI_BASE_URL,
     },
+    review::{GameReviewReport, OpeningPersonalRecord},
     sparring::{
         list_sparring_scenarios_from_conn, SparringHistoryResponse, SparringHistoryStats,
         SparringManager, SparringScenariosRequest, SparringScenariosResponse,
@@ -71,6 +72,9 @@ pub struct CoachState {
     batch_active: Arc<AtomicBool>,
     batch_cancel: Arc<AtomicBool>,
     batch_cancel_notify: Arc<tokio::sync::Notify>,
+    review_active: Arc<AtomicBool>,
+    review_cancel: Arc<AtomicBool>,
+    review_cancel_notify: Arc<tokio::sync::Notify>,
     sparring: SparringManager,
 }
 
@@ -91,6 +95,29 @@ impl BatchRunGuard {
 }
 
 impl Drop for BatchRunGuard {
+    fn drop(&mut self) {
+        self.cancel.store(false, Ordering::SeqCst);
+        self.active.store(false, Ordering::SeqCst);
+    }
+}
+
+pub struct ReviewRunGuard {
+    active: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
+}
+
+impl ReviewRunGuard {
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+
+    pub fn cancel_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.cancel_notify.clone()
+    }
+}
+
+impl Drop for ReviewRunGuard {
     fn drop(&mut self) {
         self.cancel.store(false, Ordering::SeqCst);
         self.active.store(false, Ordering::SeqCst);
@@ -158,6 +185,41 @@ impl CoachState {
     /// Returns whether a coach batch analysis is currently running.
     pub fn is_batch_running(&self) -> bool {
         self.batch_active.load(Ordering::SeqCst)
+    }
+
+    /// Acquires exclusive ownership of the game review slot, preventing two concurrent
+    /// game reviews from competing for engine resources simultaneously.
+    pub fn try_start_review(&self) -> Result<ReviewRunGuard, Error> {
+        if self
+            .review_active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(std::io::Error::other(
+                "A coach game review is already running. Cancel or wait for it to finish.",
+            )
+            .into());
+        }
+
+        self.review_cancel.store(false, Ordering::SeqCst);
+        Ok(ReviewRunGuard {
+            active: self.review_active.clone(),
+            cancel: self.review_cancel.clone(),
+            cancel_notify: self.review_cancel_notify.clone(),
+        })
+    }
+
+    /// Signals immediate cancellation for the currently active game review,
+    /// waking any in-flight engine wait via `Notify`.
+    /// Returns `true` if a review was active, `false` otherwise.
+    pub fn cancel_review(&self) -> bool {
+        if self.review_active.load(Ordering::SeqCst) {
+            self.review_cancel.store(true, Ordering::SeqCst);
+            self.review_cancel_notify.notify_waiters();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn sparring_manager(&self) -> SparringManager {
@@ -255,6 +317,7 @@ impl StoredMomentConceptContext {
             eval_after_cp: Some(self.eval_after_cp),
             win_chance_loss: Some(self.win_chance_loss),
             tactical_tags: self.tactical_tags.clone(),
+            ..ConceptExtractInput::default()
         }
     }
 }
@@ -2032,6 +2095,198 @@ impl CoachStore {
         Ok(SparringHistoryResponse { stats, sessions })
     }
 
+    /// Loads a cached `GameReviewReport` from `game_reviews`, setting `from_cache = true`.
+    pub fn get_cached_game_review(
+        &self,
+        review_key: &str,
+    ) -> Result<Option<GameReviewReport>, Error> {
+        let key = review_key.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+
+        let raw_json = self
+            .conn
+            .query_row(
+                "SELECT review_json FROM game_reviews WHERE review_key = ?",
+                params![key],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+
+        let Some(json) = raw_json else {
+            return Ok(None);
+        };
+
+        match serde_json::from_str::<GameReviewReport>(&json) {
+            Ok(mut report) => {
+                report.from_cache = true;
+                Ok(Some(report))
+            }
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Upserts a `GameReviewReport` into `game_reviews` with `current_timestamp`.
+    pub fn save_cached_game_review(
+        &self,
+        report: &GameReviewReport,
+        white_elo: Option<i32>,
+        black_elo: Option<i32>,
+    ) -> Result<(), Error> {
+        let mut to_store = report.clone();
+        to_store.from_cache = false;
+        let review_json = serde_json::to_string(&to_store).map_err(|err| {
+            std::io::Error::other(format!("failed to serialize game review: {err}"))
+        })?;
+
+        self.conn.execute(
+            "INSERT INTO game_reviews (
+                review_key, engine_name, analysis_depth, white_elo, black_elo,
+                language, tone, review_json, created_at
+             ) VALUES (
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, current_timestamp
+             )
+             ON CONFLICT (review_key) DO UPDATE SET
+                engine_name = excluded.engine_name,
+                analysis_depth = excluded.analysis_depth,
+                white_elo = excluded.white_elo,
+                black_elo = excluded.black_elo,
+                language = excluded.language,
+                tone = excluded.tone,
+                review_json = excluded.review_json,
+                created_at = excluded.created_at",
+            params![
+                report.review_key,
+                report.engine_name,
+                report.analysis_depth,
+                white_elo,
+                black_elo,
+                report.language,
+                report.tone,
+                review_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Queries `analyzed_games` for a player's personal record in a given opening
+    /// (matching by `upper(opening_eco) = upper(?)` or exact case-insensitive `opening_name`).
+    #[allow(dead_code)]
+    pub fn get_opening_personal_record(
+        &self,
+        player_name: &str,
+        opening_eco: &str,
+    ) -> Result<OpeningPersonalRecord, Error> {
+        let player = player_name.trim();
+        let target = opening_eco.trim();
+        if player.is_empty() || target.is_empty() {
+            return Ok(OpeningPersonalRecord {
+                games: 0,
+                wins: 0,
+                draws: 0,
+                losses: 0,
+            });
+        }
+
+        let record = self.conn.query_row(
+            "SELECT
+                CAST(COUNT(*) AS INTEGER),
+                CAST(COALESCE(SUM(CASE WHEN lower(result) = 'win' THEN 1 ELSE 0 END), 0) AS INTEGER),
+                CAST(COALESCE(SUM(CASE WHEN lower(result) = 'draw' THEN 1 ELSE 0 END), 0) AS INTEGER),
+                CAST(COALESCE(SUM(CASE WHEN lower(result) = 'loss' THEN 1 ELSE 0 END), 0) AS INTEGER)
+             FROM analyzed_games
+             WHERE lower(player_name) = lower(?)
+               AND (
+                   upper(COALESCE(opening_eco, '')) = upper(?)
+                   OR lower(COALESCE(opening_name, '')) = lower(?)
+               )",
+            params![player, target, target],
+            |row| {
+                Ok(OpeningPersonalRecord {
+                    games: row.get::<_, i32>(0)?.max(0) as u32,
+                    wins: row.get::<_, i32>(1)?.max(0) as u32,
+                    draws: row.get::<_, i32>(2)?.max(0) as u32,
+                    losses: row.get::<_, i32>(3)?.max(0) as u32,
+                })
+            },
+        )?;
+        Ok(record)
+    }
+
+    /// Pre-fetches aggregated personal opening records for `player_name` keyed by both
+    /// uppercased `opening_eco` and lowercased `opening_name`, allowing async callers to
+    /// perform O(1) in-memory lookups without touching DuckDB outside `spawn_blocking`.
+    pub fn load_player_opening_records(
+        &self,
+        player_name: &str,
+    ) -> Result<HashMap<String, OpeningPersonalRecord>, Error> {
+        let mut records = HashMap::new();
+        let player = player_name.trim();
+        if player.is_empty() {
+            return Ok(records);
+        }
+
+        let mut eco_stmt = self.conn.prepare(
+            "SELECT
+                upper(trim(opening_eco)),
+                CAST(COUNT(*) AS INTEGER),
+                CAST(COALESCE(SUM(CASE WHEN lower(result) = 'win' THEN 1 ELSE 0 END), 0) AS INTEGER),
+                CAST(COALESCE(SUM(CASE WHEN lower(result) = 'draw' THEN 1 ELSE 0 END), 0) AS INTEGER),
+                CAST(COALESCE(SUM(CASE WHEN lower(result) = 'loss' THEN 1 ELSE 0 END), 0) AS INTEGER)
+             FROM analyzed_games
+             WHERE lower(player_name) = lower(?)
+               AND opening_eco IS NOT NULL
+               AND trim(opening_eco) <> ''
+             GROUP BY upper(trim(opening_eco))",
+        )?;
+        let mut eco_rows = eco_stmt.query(params![player])?;
+        while let Some(row) = eco_rows.next()? {
+            let key: String = row.get(0)?;
+            records.insert(
+                key,
+                OpeningPersonalRecord {
+                    games: row.get::<_, i32>(1)?.max(0) as u32,
+                    wins: row.get::<_, i32>(2)?.max(0) as u32,
+                    draws: row.get::<_, i32>(3)?.max(0) as u32,
+                    losses: row.get::<_, i32>(4)?.max(0) as u32,
+                },
+            );
+        }
+
+        let mut name_stmt = self.conn.prepare(
+            "SELECT
+                lower(trim(opening_name)),
+                CAST(COUNT(*) AS INTEGER),
+                CAST(COALESCE(SUM(CASE WHEN lower(result) = 'win' THEN 1 ELSE 0 END), 0) AS INTEGER),
+                CAST(COALESCE(SUM(CASE WHEN lower(result) = 'draw' THEN 1 ELSE 0 END), 0) AS INTEGER),
+                CAST(COALESCE(SUM(CASE WHEN lower(result) = 'loss' THEN 1 ELSE 0 END), 0) AS INTEGER)
+             FROM analyzed_games
+             WHERE lower(player_name) = lower(?)
+               AND opening_name IS NOT NULL
+               AND trim(opening_name) <> ''
+             GROUP BY lower(trim(opening_name))",
+        )?;
+        let mut name_rows = name_stmt.query(params![player])?;
+        while let Some(row) = name_rows.next()? {
+            let key: String = row.get(0)?;
+            records.insert(
+                key,
+                OpeningPersonalRecord {
+                    games: row.get::<_, i32>(1)?.max(0) as u32,
+                    wins: row.get::<_, i32>(2)?.max(0) as u32,
+                    draws: row.get::<_, i32>(3)?.max(0) as u32,
+                    losses: row.get::<_, i32>(4)?.max(0) as u32,
+                },
+            );
+        }
+
+        Ok(records)
+    }
+
     #[allow(dead_code)]
     pub fn delete_analyzed_game(
         &self,
@@ -2096,6 +2351,7 @@ mod tests {
                 "coach_meta",
                 "critical_moments",
                 "explorer_cache",
+                "game_reviews",
                 "repertoire_sheets",
                 "sparring_sessions",
                 "srs_cards",
@@ -3550,5 +3806,220 @@ mod tests {
         assert_eq!(loaded.sheet_md, sheet.sheet_md);
         assert_eq!(loaded.opening_eco.as_deref(), Some("B00"));
         assert!(loaded.generated_at.is_some());
+    }
+
+    #[test]
+    fn game_review_cache_save_get_and_upsert_roundtrip() {
+        use super::super::review::{ClassificationCounts, PhaseGrade, SideReviewSummary};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("coach.duckdb");
+        let store = CoachStore::open_or_init(&db_path).unwrap();
+
+        let review_key = "0123456789abcdef";
+        assert!(store.get_cached_game_review(review_key).unwrap().is_none());
+
+        let make_side = |accuracy: f64, rating: i32| SideReviewSummary {
+            accuracy,
+            estimated_rating: rating,
+            counts: ClassificationCounts {
+                book: 2,
+                best: 3,
+                ..ClassificationCounts::default()
+            },
+            phase_grades: vec![PhaseGrade {
+                phase: "opening".into(),
+                accuracy: Some(accuracy),
+                grade: Some("A".into()),
+                moves_count: 5,
+            }],
+        };
+
+        let report = GameReviewReport {
+            review_key: review_key.to_string(),
+            start_fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".into(),
+            engine_name: "Stockfish 17".into(),
+            analysis_depth: 18,
+            language: "fr".into(),
+            tone: "classic".into(),
+            from_cache: false,
+            summary_line: "Partie solide.".into(),
+            opening_eco: Some("C50".into()),
+            opening_name: Some("Italian Game".into()),
+            white: make_side(91.5, 1950),
+            black: make_side(84.2, 1720),
+            key_move_plies: vec![7],
+            plies: Vec::new(),
+        };
+
+        store
+            .save_cached_game_review(&report, Some(1620), Some(1580))
+            .unwrap();
+
+        let loaded = store
+            .get_cached_game_review(review_key)
+            .unwrap()
+            .expect("cached review exists");
+        assert!(loaded.from_cache);
+        assert_eq!(loaded.review_key, review_key);
+        assert_eq!(loaded.engine_name, "Stockfish 17");
+        assert_eq!(loaded.analysis_depth, 18);
+        assert_eq!(loaded.language, "fr");
+        assert_eq!(loaded.tone, "classic");
+        assert_eq!(loaded.summary_line, "Partie solide.");
+        assert_eq!(loaded.white.estimated_rating, 1950);
+        assert_eq!(loaded.black.estimated_rating, 1720);
+        assert_eq!(loaded.key_move_plies, vec![7]);
+
+        let (white_elo, black_elo, has_ts): (Option<i32>, Option<i32>, bool) = store
+            .conn
+            .query_row(
+                "SELECT white_elo, black_elo, created_at IS NOT NULL FROM game_reviews WHERE review_key = ?",
+                params![review_key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(white_elo, Some(1620));
+        assert_eq!(black_elo, Some(1580));
+        assert!(has_ts);
+
+        // Upsert updates in-place without duplicating rows.
+        let mut updated_report = report.clone();
+        updated_report.analysis_depth = 20;
+        updated_report.summary_line = "Mise à jour profondeur 20.".into();
+        store
+            .save_cached_game_review(&updated_report, Some(1650), Some(1600))
+            .unwrap();
+
+        let row_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM game_reviews WHERE review_key = ?",
+                params![review_key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(row_count, 1);
+
+        let reloaded = store
+            .get_cached_game_review(review_key)
+            .unwrap()
+            .expect("updated cached review exists");
+        assert!(reloaded.from_cache);
+        assert_eq!(reloaded.analysis_depth, 20);
+        assert_eq!(reloaded.summary_line, "Mise à jour profondeur 20.");
+    }
+
+    #[test]
+    fn opening_personal_record_aggregates_wins_draws_losses_case_insensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("coach.duckdb");
+        let store = CoachStore::open_or_init(&db_path).unwrap();
+
+        let make_game = |id: i32, player: &str, eco: &str, name: &str, result: &str| {
+            AnalyzedGameRecord {
+                source_db: "openings.duckdb".into(),
+                source_game_id: id,
+                player_name: player.into(),
+                player_color: "white".into(),
+                opponent_name: Some("Opponent".into()),
+                player_elo: Some(1600),
+                opponent_elo: Some(1600),
+                result: result.into(),
+                time_control: Some("300+0".into()),
+                time_class: "blitz".into(),
+                played_at: Some("2026-12-20 12:00:00".into()),
+                ply_count: Some(40),
+                opening_eco: Some(eco.into()),
+                opening_name: Some(name.into()),
+                acpl: Some(40.0),
+                accuracy: Some(80.0),
+                blunders: 0,
+                mistakes: 1,
+                inaccuracies: 1,
+                engine_name: Some("Stockfish".into()),
+                analysis_depth: Some(16),
+            }
+        };
+
+        store
+            .upsert_analyzed_game(&make_game(1, "Alice", "C50", "Italian Game", "win"))
+            .unwrap();
+        store
+            .upsert_analyzed_game(&make_game(2, "alice", "c50", "Italian Game", "win"))
+            .unwrap();
+        store
+            .upsert_analyzed_game(&make_game(3, "Alice", "C50", "Italian Game", "draw"))
+            .unwrap();
+        store
+            .upsert_analyzed_game(&make_game(4, "Alice", "C50", "Italian Game", "loss"))
+            .unwrap();
+        store
+            .upsert_analyzed_game(&make_game(5, "Alice", "B20", "Sicilian Defense", "win"))
+            .unwrap();
+        store
+            .upsert_analyzed_game(&make_game(6, "Bob", "C50", "Italian Game", "loss"))
+            .unwrap();
+
+        let rec_eco = store.get_opening_personal_record("ALICE", "c50").unwrap();
+        assert_eq!(
+            rec_eco,
+            OpeningPersonalRecord {
+                games: 4,
+                wins: 2,
+                draws: 1,
+                losses: 1,
+            }
+        );
+
+        let rec_name = store
+            .get_opening_personal_record("Alice", "italian game")
+            .unwrap();
+        assert_eq!(rec_name, rec_eco);
+
+        let rec_missing = store.get_opening_personal_record("Alice", "E99").unwrap();
+        assert_eq!(
+            rec_missing,
+            OpeningPersonalRecord {
+                games: 0,
+                wins: 0,
+                draws: 0,
+                losses: 0,
+            }
+        );
+
+        let all_records = store.load_player_opening_records("alice").unwrap();
+        assert_eq!(all_records.get("C50"), Some(&rec_eco));
+        assert_eq!(all_records.get("italian game"), Some(&rec_eco));
+        assert_eq!(
+            all_records.get("B20"),
+            Some(&OpeningPersonalRecord {
+                games: 1,
+                wins: 1,
+                draws: 0,
+                losses: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn review_guard_prevents_concurrent_runs_and_supports_cancellation() {
+        let state = CoachState::default();
+        assert!(!state.cancel_review());
+
+        let guard = state.try_start_review().unwrap();
+        assert!(state.try_start_review().is_err());
+        assert!(!guard.cancel_flag().load(Ordering::SeqCst));
+
+        let notify = guard.cancel_notify();
+        assert!(state.cancel_review());
+        assert!(guard.cancel_flag().load(Ordering::SeqCst));
+        let _ = notify;
+
+        drop(guard);
+        assert!(!state.cancel_review());
+
+        let guard2 = state.try_start_review().unwrap();
+        assert!(!guard2.cancel_flag().load(Ordering::SeqCst));
     }
 }

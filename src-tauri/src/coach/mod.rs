@@ -6,11 +6,15 @@ pub mod llm;
 pub mod metrics;
 pub mod reader;
 pub mod repertoire;
+pub mod review;
 pub mod sparring;
 pub mod srs;
 pub mod store;
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -40,6 +44,15 @@ pub use repertoire::{
 pub use repertoire::{
     ExplorerMoveOption, ExplorerPositionStats, RepertoireAuditSummary, RepertoireGap,
     RepertoirePruningCandidate,
+};
+pub use review::{
+    GameReviewProgress, GameReviewReport, GameReviewRequest, ReviewRetryMoveRequest,
+    ReviewRetryMoveResult,
+};
+#[allow(unused_imports)]
+pub use review::{
+    BookMoveContext, BubbleToken, ClassificationCounts, GameReviewPly, OpeningPersonalRecord,
+    PhaseGrade, ReviewShowAction, SideReviewSummary,
 };
 pub use sparring::{
     SparringFinishRequest, SparringHistoryResponse, SparringMoveRequest, SparringMoveResponse,
@@ -671,4 +684,137 @@ pub async fn coach_list_sparring_sessions(
     })
     .await
     .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_run_game_review(
+    request: GameReviewRequest,
+    on_progress: tauri::ipc::Channel<GameReviewProgress>,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<GameReviewReport, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    let start_fen = request.start_fen.clone();
+    let moves_uci = request.moves_uci.clone();
+    let go_mode = request.go_mode.clone();
+    let tone = review::normalize_review_tone(request.tone.as_deref()).to_string();
+    let force_recompute = request.force_recompute;
+    let player_name_opt = request
+        .player_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    // Resolve language, check DuckDB cache, and pre-fetch personal opening records inside
+    // spawn_blocking so CoachStore's mutex is never held across an .await point.
+    let db_path_for_load = db_path.clone();
+    let state_for_load = coach_state.clone();
+    let (language, cached_report, opening_records) = tokio::task::spawn_blocking(move || {
+        state_for_load.with_store(&db_path_for_load, |store| {
+            let raw_lang = store
+                .get_llm_config()
+                .map(|cfg| cfg.language)
+                .unwrap_or_else(|_| "fr".to_string());
+            let language = review::normalize_review_language(&raw_lang).to_string();
+            let review_key =
+                review::compute_review_key(&start_fen, &moves_uci, &go_mode, &language, &tone);
+
+            if !force_recompute {
+                if let Some(cached) = store.get_cached_game_review(&review_key)? {
+                    return Ok((language, Some(cached), HashMap::new()));
+                }
+            }
+
+            let opening_records = match player_name_opt.as_deref() {
+                Some(player) => store
+                    .load_player_opening_records(player)
+                    .unwrap_or_default(),
+                None => HashMap::new(),
+            };
+
+            Ok((language, None, opening_records))
+        })
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))??;
+
+    if let Some(cached) = cached_report {
+        return Ok(cached);
+    }
+
+    let guard = state.coach.try_start_review()?;
+    let cancel_flag = guard.cancel_flag();
+    let cancel_notify = guard.cancel_notify();
+
+    let report = review::run_game_review_with_uci(
+        &request,
+        &language,
+        cancel_flag.as_ref(),
+        cancel_notify.as_ref(),
+        |progress| {
+            let _ = on_progress.send(progress);
+        },
+        |opening_key| {
+            let trimmed = opening_key.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            opening_records
+                .get(&trimmed.to_ascii_lowercase())
+                .or_else(|| opening_records.get(&trimmed.to_ascii_uppercase()))
+                .cloned()
+                .filter(|rec| rec.games > 0)
+        },
+    )
+    .await?;
+
+    drop(guard);
+
+    let report_for_save = report.clone();
+    let white_elo = request.white_elo;
+    let black_elo = request.black_elo;
+    tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| {
+            store.save_cached_game_review(&report_for_save, white_elo, black_elo)
+        })
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))??;
+
+    Ok(report)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_cancel_game_review(state: tauri::State<'_, AppState>) -> Result<bool, Error> {
+    Ok(state.coach.cancel_review())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_get_cached_game_review(
+    review_key: String,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<GameReviewReport>, Error> {
+    let db_path = app.path().app_data_dir()?.join("coach.duckdb");
+    let coach_state = state.coach.clone();
+
+    tokio::task::spawn_blocking(move || {
+        coach_state.with_store(&db_path, |store| store.get_cached_game_review(&review_key))
+    })
+    .await
+    .map_err(|err| std::io::Error::other(err.to_string()))?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn coach_check_review_retry_move(
+    request: ReviewRetryMoveRequest,
+) -> Result<ReviewRetryMoveResult, Error> {
+    review::check_review_retry_move(&request)
 }

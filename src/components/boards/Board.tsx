@@ -56,6 +56,7 @@ import ShowMaterial from "../common/ShowMaterial";
 import { TreeStateContext } from "../common/TreeStateContext";
 import FideInfo from "../databases/FideInfo";
 import { updateCardPerformance } from "../files/opening";
+import { coachBoardOverrideAtom, coachReviewOverlayShapesAtom } from "../coach/coachReviewState";
 import { arrowColors } from "../panels/analysis/BestMoves";
 import AnnotationHint from "./AnnotationHint";
 import { BoardBar } from "./BoardBar";
@@ -164,6 +165,8 @@ function Board({
   const keyMap = useAtomValue(keyMapAtom);
   useHotkeys(keyMap.SWAP_ORIENTATION.keys, () => toggleOrientation());
   const currentTab = useAtomValue(currentTabAtom);
+  const coachOverride = useAtomValue(coachBoardOverrideAtom)[currentTab?.value ?? ""] ?? null;
+  const coachOverlayShapes = useAtomValue(coachReviewOverlayShapesAtom)[currentTab?.value ?? ""];
   const tabFile = getTabFile(currentTab);
   const [evalOpen, setEvalOpen] = useAtom(currentEvalOpenAtom);
 
@@ -376,6 +379,31 @@ function Board({
       ? [chessgroundMove(currentNode.move)[0], makeSquare(square)!]
       : undefined;
 
+  const displayFen = coachOverride?.fen ?? currentNode.fen;
+  const displayTurn = coachOverride?.turnColor ?? turn;
+  const displayLastMove = coachOverride
+    ? coachOverride.lastMove
+    : moveHighlight && !editingMode
+      ? lastMove
+      : undefined;
+  const displayShapes = coachOverride
+    ? (coachOverride.shapes ?? [])
+    : coachOverlayShapes?.length
+      ? shapes.concat(coachOverlayShapes)
+      : shapes;
+  const displayMovableColor = coachOverride
+    ? coachOverride.mode === "retry"
+      ? displayTurn
+      : undefined
+    : movableColor;
+  const displayDests = coachOverride
+    ? coachOverride.mode === "retry"
+      ? (coachOverride.movableDests as Map<SquareName, SquareName[]> | undefined)
+      : undefined
+    : editingMode || viewOnly || (disableVariations && currentNode.children.length > 0)
+      ? undefined
+      : dests;
+
   const topPlayer = orientation === "white" ? headers.black : headers.white;
   const bottomPlayer = orientation === "white" ? headers.white : headers.black;
 
@@ -430,7 +458,8 @@ function Board({
             }}
             gap="sm"
           >
-            {showComments &&
+            {!coachOverride &&
+              showComments &&
               currentNode.annotations.length > 0 &&
               currentNode.move &&
               square !== undefined && (
@@ -478,7 +507,7 @@ function Board({
               className={`${classes.chessboard} ${is3d ? "is3d" : ""}`}
               ref={boardRef}
               onClick={() => {
-                eraseDrawablesOnClick && clearShapes();
+                if (!coachOverride && eraseDrawablesOnClick) clearShapes();
               }}
               onWheel={(e) => {
                 if (enableBoardScroll) {
@@ -508,24 +537,23 @@ function Board({
 
               <Chessground
                 ref={cgRef}
-                setBoardFen={setBoardFen}
+                setBoardFen={coachOverride ? undefined : setBoardFen}
                 orientation={orientation}
-                fen={currentNode.fen}
+                fen={displayFen}
                 animation={{ enabled: !editingMode }}
                 coordinates={showCoordinates !== "no"}
                 coordinatesOnSquares={showCoordinates === "all"}
                 movable={{
-                  free: editingMode,
-                  color: movableColor,
-                  dests:
-                    editingMode || viewOnly
-                      ? undefined
-                      : disableVariations && currentNode.children.length > 0
-                        ? undefined
-                        : dests,
+                  free: coachOverride ? false : editingMode,
+                  color: displayMovableColor,
+                  dests: displayDests,
                   showDests,
                   events: {
                     after(orig, dest, metadata) {
+                      if (coachOverride) {
+                        coachOverride.onUserMove?.(orig, dest);
+                        return;
+                      }
                       if (!editingMode) {
                         const from = parseSquare(orig)!;
                         const to = parseSquare(dest)!;
@@ -561,7 +589,7 @@ function Board({
                 }}
                 events={{
                   select: (key) => {
-                    if (editingMode && selectedPiece) {
+                    if (!coachOverride && editingMode && selectedPiece) {
                       const square = parseSquare(key);
                       if (square) {
                         const setup = parseFen(currentNode.fen).unwrap();
@@ -571,21 +599,26 @@ function Board({
                     }
                   },
                 }}
-                turnColor={turn}
-                check={moveHighlight && pos?.isCheck()}
-                lastMove={moveHighlight && !editingMode ? lastMove : undefined}
+                turnColor={displayTurn}
+                check={
+                  moveHighlight &&
+                  (coachOverride
+                    ? positionFromFen(coachOverride.fen)[0]?.isCheck()
+                    : pos?.isCheck())
+                }
+                lastMove={displayLastMove}
                 premovable={{
-                  enabled: enablePremoves && !editingMode && !viewOnly,
+                  enabled: enablePremoves && !editingMode && !viewOnly && !coachOverride,
                 }}
                 draggable={{
                   enabled: true,
-                  deleteOnDropOff: editingMode,
+                  deleteOnDropOff: coachOverride ? false : editingMode,
                 }}
                 drawable={{
                   enabled: true,
                   visible: true,
                   defaultSnapToValidMove: snapArrows,
-                  autoShapes: shapes,
+                  autoShapes: displayShapes,
                   brushes: {
                     variation: {
                       key: "v",
@@ -595,6 +628,7 @@ function Board({
                     },
                   } as unknown as DrawBrushes,
                   onChange: (shapes) => {
+                    if (coachOverride) return;
                     setShapes(shapes);
                   },
                 }}

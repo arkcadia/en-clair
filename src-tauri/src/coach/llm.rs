@@ -812,10 +812,28 @@ fn build_allowlists(
             extract_san_squares(mv, &mut sq_allow);
         }
     }
+    if let Some(ref refut) = concepts.refutation_outcome {
+        for mv in &refut.pv_san {
+            san_allow.insert(normalize_san(mv));
+            extract_san_squares(mv, &mut sq_allow);
+        }
+    }
+    if let Some(ref threat) = concepts.threat_outcome {
+        for mv in &threat.pv_san {
+            san_allow.insert(normalize_san(mv));
+            extract_san_squares(mv, &mut sq_allow);
+        }
+    }
 
     insert_uci_squares(input.played_uci.as_deref(), &mut sq_allow);
     insert_uci_squares(input.best_uci.as_deref(), &mut sq_allow);
     for uci in &input.best_pv_uci {
+        insert_uci_squares(Some(uci.as_str()), &mut sq_allow);
+    }
+    for uci in &input.refutation_pv_uci {
+        insert_uci_squares(Some(uci.as_str()), &mut sq_allow);
+    }
+    for uci in &input.null_move_threat_uci {
         insert_uci_squares(Some(uci.as_str()), &mut sq_allow);
     }
 
@@ -1485,6 +1503,68 @@ fn socratic_level3_text(concepts: &MoveComparisonConcepts, fr: bool) -> String {
         }
     }
 
+    if let Some(ref refut) = concepts.refutation_outcome {
+        if !refut.pv_san.is_empty() {
+            let refut_str = refut.pv_san.join(" ");
+            if refut.ends_in_checkmate {
+                lines.push(if fr {
+                    format!("- Réfutation adverse forçant le mat : `{refut_str}`.")
+                } else {
+                    format!("- Opponent refutation forcing checkmate: `{refut_str}`.")
+                });
+            } else if refut.material_delta_for_mover >= 2 {
+                lines.push(if fr {
+                    format!(
+                        "- Réfutation adverse (`{refut_str}`) : perte matérielle de {} points.",
+                        refut.material_delta_for_mover
+                    )
+                } else {
+                    format!(
+                        "- Opponent refutation (`{refut_str}`): loses {} points of material.",
+                        refut.material_delta_for_mover
+                    )
+                });
+            } else {
+                lines.push(if fr {
+                    format!("- Réfutation adverse : `{refut_str}`.")
+                } else {
+                    format!("- Opponent refutation: `{refut_str}`.")
+                });
+            }
+        }
+    }
+
+    if let Some(ref threat) = concepts.threat_outcome {
+        if !threat.pv_san.is_empty() {
+            let threat_str = threat.pv_san.join(" ");
+            if threat.ends_in_checkmate {
+                lines.push(if fr {
+                    format!("- Menace adverse directe (mat) : `{threat_str}`.")
+                } else {
+                    format!("- Direct opponent threat (checkmate): `{threat_str}`.")
+                });
+            } else if threat.material_delta_for_mover >= 2 {
+                lines.push(if fr {
+                    format!(
+                        "- Menace adverse directe (`{threat_str}`) : gain adverse potentiel de +{} points.",
+                        threat.material_delta_for_mover
+                    )
+                } else {
+                    format!(
+                        "- Direct opponent threat (`{threat_str}`): threatens +{} points of material.",
+                        threat.material_delta_for_mover
+                    )
+                });
+            } else {
+                lines.push(if fr {
+                    format!("- Menace adverse à anticiper : `{threat_str}`.")
+                } else {
+                    format!("- Opponent threat to anticipate: `{threat_str}`.")
+                });
+            }
+        }
+    }
+
     lines.push(takeaway_rule_for_theme(primary_theme(concepts), fr).to_string());
     lines.join("\n\n")
 }
@@ -1584,6 +1664,70 @@ fn render_explain_offline(
     } else {
         for delta in blunder_deltas {
             s1.push(format!("- {}", render_delta_line(delta, best_san, fr)));
+        }
+    }
+
+    if !same_move {
+        if let Some(ref refut) = concepts.refutation_outcome {
+            if !refut.pv_san.is_empty() {
+                let refut_str = refut.pv_san.join(" ");
+                if refut.ends_in_checkmate {
+                    s1.push(if fr {
+                        format!("- Réfutation concrète forçant le mat : `{refut_str}`.")
+                    } else {
+                        format!("- Concrete refutation forcing checkmate: `{refut_str}`.")
+                    });
+                } else if refut.material_delta_for_mover >= 2 {
+                    s1.push(if fr {
+                        format!(
+                            "- Réfutation concrète : `{refut_str}` (l'adversaire gagne +{} points de matériel).",
+                            refut.material_delta_for_mover
+                        )
+                    } else {
+                        format!(
+                            "- Concrete refutation: `{refut_str}` (opponent wins +{} points of material).",
+                            refut.material_delta_for_mover
+                        )
+                    });
+                } else {
+                    s1.push(if fr {
+                        format!("- Réfutation principale de l'adversaire : `{refut_str}`.")
+                    } else {
+                        format!("- Opponent's main refutation: `{refut_str}`.")
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(ref threat) = concepts.threat_outcome {
+        if !threat.pv_san.is_empty() {
+            let threat_str = threat.pv_san.join(" ");
+            if threat.ends_in_checkmate {
+                s1.push(if fr {
+                    format!("- Menace adverse directe (mat) : `{threat_str}`.")
+                } else {
+                    format!("- Direct opponent threat (checkmate): `{threat_str}`.")
+                });
+            } else if threat.material_delta_for_mover >= 2 {
+                s1.push(if fr {
+                    format!(
+                        "- Menace adverse directe : `{threat_str}` (+{} points de matériel pour l'adversaire).",
+                        threat.material_delta_for_mover
+                    )
+                } else {
+                    format!(
+                        "- Direct opponent threat: `{threat_str}` (+{} points of material for the opponent).",
+                        threat.material_delta_for_mover
+                    )
+                });
+            } else {
+                s1.push(if fr {
+                    format!("- Menace adverse à anticiper : `{threat_str}`.")
+                } else {
+                    format!("- Opponent threat to anticipate: `{threat_str}`.")
+                });
+            }
         }
     }
     sections.push(s1.join("\n"));
@@ -1859,6 +2003,28 @@ fn render_compare_plans_offline(concepts: &MoveComparisonConcepts, fr: bool) -> 
         }
     }
 
+    if let Some(ref refut) = concepts.refutation_outcome {
+        if !refut.pv_san.is_empty() {
+            let refut_str = refut.pv_san.join(" ");
+            sections.push(if fr {
+                format!("- **Réfutation après le coup joué** : `{refut_str}`.")
+            } else {
+                format!("- **Refutation after played move**: `{refut_str}`.")
+            });
+        }
+    }
+
+    if let Some(ref threat) = concepts.threat_outcome {
+        if !threat.pv_san.is_empty() {
+            let threat_str = threat.pv_san.join(" ");
+            sections.push(if fr {
+                format!("- **Menace adverse directe** : `{threat_str}`.")
+            } else {
+                format!("- **Direct opponent threat**: `{threat_str}`.")
+            });
+        }
+    }
+
     sections.join("\n")
 }
 
@@ -1909,6 +2075,26 @@ fn format_dossier_full(concepts: &MoveComparisonConcepts, input: &ConceptExtract
             pv.material_delta_for_mover,
             pv.ends_in_checkmate
         ));
+    }
+    if let Some(ref refut) = concepts.refutation_outcome {
+        if !refut.pv_san.is_empty() {
+            lines.push(format!(
+                "refutation_pv_san={} | opponent_material_delta={} | opponent_checkmate={}",
+                refut.pv_san.join(" "),
+                refut.material_delta_for_mover,
+                refut.ends_in_checkmate
+            ));
+        }
+    }
+    if let Some(ref threat) = concepts.threat_outcome {
+        if !threat.pv_san.is_empty() {
+            lines.push(format!(
+                "opponent_threat_pv_san={} | opponent_material_delta={} | opponent_checkmate={}",
+                threat.pv_san.join(" "),
+                threat.material_delta_for_mover,
+                threat.ends_in_checkmate
+            ));
+        }
     }
 
     if input.eval_before_cp.is_some() || input.eval_after_cp.is_some() {
@@ -2056,7 +2242,7 @@ pub fn build_prompt_messages(
     let mode_instructions = match mode {
         CoachExplainMode::Explain => {
             "Mode: EXPLAIN. Produce concise Markdown (~150 words max) with 3 short sections:\n\
-             1. What is wrong with the played move.\n\
+             1. What is wrong with the played move (cite refutation_pv_san or opponent_threat_pv_san when provided in the dossier).\n\
              2. Why the best move works (using only moves/PV/facts in the dossier).\n\
              3. One actionable takeaway rule."
         }
@@ -2828,6 +3014,7 @@ mod tests {
             eval_after_cp: Some(-290),
             win_chance_loss: Some(52.0),
             tactical_tags: vec!["hanging_piece".to_string(), "missed_tactic".to_string()],
+            ..ConceptExtractInput::default()
         }
     }
 
@@ -3408,6 +3595,7 @@ mod tests {
             eval_after_cp: Some(-320),
             win_chance_loss: Some(30.0),
             tactical_tags: vec!["hanging_piece".to_string()],
+            ..ConceptExtractInput::default()
         };
         let pawn_concepts = extract_move_comparison(&pawn_input).expect("pawn concepts");
         assert_eq!(pawn_concepts.best_san.as_deref(), Some("d3"));
@@ -3440,5 +3628,102 @@ mod tests {
         assert!(spoiler_check
             .blocking_violations
             .contains(&"spoiler_level_2".to_string()));
+    }
+
+    #[test]
+    fn refutation_and_null_move_threat_enrich_dossier_offline_and_grounding_allowlists() {
+        let input = ConceptExtractInput {
+            fen_before: "3r2k1/5pp1/5q1p/8/1n6/5N2/3Q1PPP/4R1K1 w - - 0 1".to_string(),
+            played_uci: Some("f3h4".to_string()),
+            best_uci: Some("d2b4".to_string()),
+            best_pv_uci: vec!["d2b4".to_string(), "f6d6".to_string()],
+            refutation_pv_uci: vec![
+                "d8d2".to_string(),
+                "e1e8".to_string(),
+                "g8h7".to_string(),
+            ],
+            null_move_threat_uci: vec!["d8d2".to_string(), "f3d2".to_string()],
+            eval_before_cp: Some(320),
+            eval_after_cp: Some(-850),
+            win_chance_loss: Some(68.0),
+            tactical_tags: vec!["hanging_piece".to_string()],
+        };
+        let concepts = extract_move_comparison(&input).expect("concepts");
+        assert!(concepts.refutation_outcome.is_some());
+        assert!(concepts.threat_outcome.is_some());
+
+        // 1. Prompt dossier for Explain includes concrete refutation & opponent threat lines.
+        let prompt_msgs =
+            build_prompt_messages(&concepts, &input, CoachExplainMode::Explain, "fr");
+        let dossier = &prompt_msgs[1].content;
+        assert!(
+            dossier.contains("refutation_pv_san=Rxd2 Re8+ Kh7 | opponent_material_delta=9 | opponent_checkmate=false"),
+            "dossier missing refutation_pv_san:\n{dossier}"
+        );
+        assert!(
+            dossier.contains("opponent_threat_pv_san=Rxd2 Nxd2 | opponent_material_delta=4 | opponent_checkmate=false"),
+            "dossier missing opponent_threat_pv_san:\n{dossier}"
+        );
+
+        // 2. Grounded prose citing refutation moves (Rxd2, Re8+, Kh7), threat moves (Nxd2),
+        //    and their UCI squares (e1, e8, g8, h7, d8, d2) passes verify_grounding cleanly.
+        let grounded_reply = "### 1. Problème\nAprès **Nh4**, la menace adverse **Rxd2** (qui aurait \
+                              forcé **Nxd2** avant votre coup) devient décisive : la réfutation \
+                              **Rxd2 Re8+ Kh7** gagne la dame (depuis d8 vers d2, puis e1 vers e8 \
+                              et g8 vers h7).\n\
+                              ### 2. Meilleur coup\n**Qxb4** (suivi de **Qd6**) sauve la dame.\n\
+                              ### 3. Principe\nVérifiez les pièces attaquées.";
+        let clean_report =
+            verify_grounding(grounded_reply, &concepts, &input, CoachExplainMode::Explain);
+        assert!(
+            clean_report.is_clean(),
+            "expected refutation/threat moves to pass grounding cleanly, got {:?}",
+            clean_report
+        );
+
+        // 3. An ungrounded move MUST still fail grounding with a blocking violation.
+        let bad_reply = "Après Nh4, les Noirs jouent Rxd2, ou bien **Qa1#** immédiatement.";
+        let bad_report = verify_grounding(bad_reply, &concepts, &input, CoachExplainMode::Explain);
+        assert!(
+            bad_report
+                .blocking_violations
+                .contains(&"ungrounded_move:Qa1#".to_string()),
+            "expected ungrounded_move:Qa1#, got {:?}",
+            bad_report
+        );
+
+        // 4. Offline explanations mention refutation/threat and pass verify_grounding across all 5 modes.
+        for lang in ["fr", "en"] {
+            for mode in [
+                CoachExplainMode::Explain,
+                CoachExplainMode::ComparePlans,
+                CoachExplainMode::SocraticHint(1),
+                CoachExplainMode::SocraticHint(2),
+                CoachExplainMode::SocraticHint(3),
+            ] {
+                let offline = render_offline_explanation(&concepts, &input, mode, lang);
+                let check = verify_grounding(&offline, &concepts, &input, mode);
+                assert!(
+                    check.is_clean(),
+                    "offline ({lang}, {mode:?}) failed grounding: {:?}\n{offline}",
+                    check
+                );
+                if matches!(
+                    mode,
+                    CoachExplainMode::Explain
+                        | CoachExplainMode::ComparePlans
+                        | CoachExplainMode::SocraticHint(3)
+                ) {
+                    assert!(
+                        offline.contains("Rxd2 Re8+ Kh7"),
+                        "offline ({lang}, {mode:?}) missing refutation line:\n{offline}"
+                    );
+                    assert!(
+                        offline.contains("Rxd2 Nxd2"),
+                        "offline ({lang}, {mode:?}) missing threat line:\n{offline}"
+                    );
+                }
+            }
+        }
     }
 }

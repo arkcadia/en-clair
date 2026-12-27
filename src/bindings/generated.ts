@@ -720,6 +720,38 @@ async coachListSparringSessions(playerName: string, limit: number | null) : Prom
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async coachRunGameReview(request: GameReviewRequest, onProgress: TAURI_CHANNEL<GameReviewProgress>) : Promise<Result<GameReviewReport, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_run_game_review", { request, onProgress }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachCancelGameReview() : Promise<Result<boolean, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_cancel_game_review") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachGetCachedGameReview(reviewKey: string) : Promise<Result<GameReviewReport | null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_get_cached_game_review", { reviewKey }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async coachCheckReviewRetryMove(request: ReviewRetryMoveRequest) : Promise<Result<ReviewRetryMoveResult, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("coach_check_review_retry_move", { request }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -752,6 +784,9 @@ export type ActivityFacts = { undeveloped_minors: string[]; rooks_on_open_files:
 export type AnalysisOptions = { fen: string; moves: string[]; annotateNovelties: boolean; referenceDb: string | null; reversed: boolean }
 export type BestMoves = { nodes: number; depth: number; score: Score; uciMoves: string[]; sanMoves: string[]; multipv: number; nps: number }
 export type BestMovesPayload = { bestLines: BestMoves[]; engine: string; tab: string; fen: string; moves: string[]; progress: number }
+export type BookMoveContext = { eco: string | null; name: string; personal_games: number; personal_wins: number; personal_draws: number; personal_losses: number }
+export type BubbleToken = { text: string; highlight_squares: string[]; arrows: ConceptArrow[]; emphasis: string | null }
+export type ClassificationCounts = { book: number; brilliant: number; great: number; best: number; excellent: number; good: number; inaccuracy: number; mistake: number; miss: number; blunder: number; tricky: number }
 export type ClockUpdateEvent = { gameId: string; whiteTime: bigint | null; blackTime: bigint | null }
 export type CoachBatchProgress = { completed_games: number; total_games: number; skipped_games: number; current_game_id: number | null; current_ply: number; total_plies: number; moments_found: number }
 export type CoachBatchRequest = { source_db: string; player_name: string; engine_path: string; engine_name: string; engine_options: EngineOption[]; go_mode: GoMode; max_games: number | null; force_reanalyze: boolean; multipv?: number | null }
@@ -770,7 +805,7 @@ export type CoachSourceSummary = { db_path: string; player_name: string; total_p
 export type CoachStatus = { db_path: string; schema_version: string; analyzed_games_count: number; critical_moments_count: number; batch_running: boolean }
 export type ConceptArrow = { from: string; to: string; color: string }
 export type ConceptDelta = { code: string; category: string; polarity: string; squares: string[]; fact: string }
-export type ConceptExtractInput = { fen_before: string; played_uci?: string | null; best_uci?: string | null; best_pv_uci?: string[]; eval_before_cp?: number | null; eval_after_cp?: number | null; win_chance_loss?: number | null; tactical_tags?: string[] }
+export type ConceptExtractInput = { fen_before: string; played_uci?: string | null; best_uci?: string | null; best_pv_uci?: string[]; refutation_pv_uci?: string[]; null_move_threat_uci?: string[]; eval_before_cp?: number | null; eval_after_cp?: number | null; win_chance_loss?: number | null; tactical_tags?: string[] }
 export type CriticalMomentItem = { id: string; source_db: string; source_game_id: number; player_name: string; ply: number; fen_before: string; played_uci: string; played_san: string; best_uci: string; best_san: string; best_pv_uci: string; eval_before_cp: number; eval_after_cp: number; win_chance_loss: number; severity: string; phase: string; clock_remaining_sec: number | null; move_time_sec: number | null; is_sacrifice: boolean; tactical_tags: string[]; concepts_json: string | null; explanation_md: string | null; opponent_name: string | null; player_color: string; played_at: string | null; opening_eco: string | null; opening_name: string | null; time_control: string | null; result: string }
 export type DatabaseInfo = { needs_conversion: boolean; title: string; description: string; player_count: number; event_count: number; game_count: number; storage_size: bigint; filename: string }
 export type DatabaseProgress = { id: string; progress: number }
@@ -791,6 +826,10 @@ export type GameOutcome = "Won" | "Drawn" | "Lost"
 export type GameOverEvent = { gameId: string; result: GameResult; moves: GameMove[] }
 export type GameQuery = { options?: QueryOptions<GameSort> | null; player1?: string | null; player2?: string | null; tournament?: string | null; start_date?: string | null; end_date?: string | null; range1?: [number, number] | null; range2?: [number, number] | null; sides?: Sides | null; outcome?: string | null; position?: PositionQueryJs | null; wanted_result?: string | null }
 export type GameResult = { type: "whiteWins"; reason: GameEndReason } | { type: "blackWins"; reason: GameEndReason } | { type: "draw"; reason: DrawReason }
+export type GameReviewPly = { ply: number; mover_color: string; fen_before: string; fen_after: string; played_uci: string; played_san: string; dest_square: string; best_uci: string; best_san: string; best_pv_uci: string[]; best_pv_san: string[]; refutation_pv_uci: string[]; refutation_pv_san: string[]; null_move_threat_uci: string[]; null_move_threat_san: string[]; threat_summary: string | null; eval_before_cp: number; eval_after_cp: number; eval_after_white_cp: number; mate_after_white: number | null; expected_points_before: number; expected_points_after: number; expected_points_loss: number; expected_points_white: number; phase: string; classification: string; is_key_move: boolean; is_last_book_move: boolean; headline: string; tokens: BubbleToken[]; show_action: ReviewShowAction | null; best_line_action: ReviewShowAction | null; retry_eligible: boolean; retry_acceptable_ucis: string[]; opening_context: BookMoveContext | null; concepts_summary_tags: string[] }
+export type GameReviewProgress = { stage: string; completed_steps: number; total_steps: number; current_ply: number }
+export type GameReviewReport = { review_key: string; start_fen: string; engine_name: string; analysis_depth: number; language: string; tone: string; from_cache: boolean; summary_line: string; opening_eco: string | null; opening_name: string | null; white: SideReviewSummary; black: SideReviewSummary; key_move_plies: number[]; plies: GameReviewPly[] }
+export type GameReviewRequest = { start_fen: string; moves_uci: string[]; white_name?: string | null; black_name?: string | null; white_elo?: number | null; black_elo?: number | null; player_name?: string | null; engine_path: string; engine_name: string; engine_options?: EngineOption[]; go_mode: GoMode; tone?: string | null; enable_null_move_threat?: boolean | null; force_recompute?: boolean }
 export type GameSort = "id" | "date" | "whiteElo" | "blackElo" | "averageElo" | "ply_count"
 export type GameState = { gameId: string; status: GameStatus; initialFen: string; moves: GameMove[]; currentFen: string; ply: number; turn: string; whiteTime: bigint | null; blackTime: bigint | null; whitePlayer: string; blackPlayer: string }
 export type GameStatus = "playing" | { finished: { result: GameResult } }
@@ -800,7 +839,7 @@ export type KingSafetyFacts = { king_square: string; in_check: boolean; can_cast
 export type MaterialFacts = { white: SideMaterial; black: SideMaterial; balance_white: number; white_bishop_pair: boolean; black_bishop_pair: boolean }
 export type MoveAnalysis = { best: BestMoves[]; novelty: boolean; is_sacrifice: boolean }
 export type MoveBandStat = { band: string; moments_count: number; blunders: number; avg_win_chance_loss: number; total_win_chance_loss: number }
-export type MoveComparisonConcepts = { schema_version: number; side_to_move: string; phase: string; played_san: string | null; best_san: string | null; before: PositionFacts; after_played: PositionFacts | null; after_best: PositionFacts | null; pv_outcome: PvOutcomeFacts | null; deltas: ConceptDelta[]; socratic_hints: SocraticHint[] }
+export type MoveComparisonConcepts = { schema_version: number; side_to_move: string; phase: string; played_san: string | null; best_san: string | null; before: PositionFacts; after_played: PositionFacts | null; after_best: PositionFacts | null; pv_outcome: PvOutcomeFacts | null; refutation_outcome?: PvOutcomeFacts | null; threat_outcome?: PvOutcomeFacts | null; deltas: ConceptDelta[]; socratic_hints: SocraticHint[] }
 export type NormalizedGame = { id: number; fen: string; event: string; site: string; date?: string | null; time?: string | null; round?: string | null; white: string; white_elo?: number | null; black: string; black_elo?: number | null; result: Outcome; ply_count?: number | null; moves: string; time_control?: string | null; other?: Partial<{ [key in string]: string }> | null }
 export type OpeningBookConfig = { path: string; maxPly?: bigint }
 export type OpeningLeakStat = { player_color: string; opening_eco: string; opening_name: string; games_count: number; wins: number; draws: number; losses: number; win_rate_pct: number; avg_accuracy: number; opening_phase_errors: number; opening_total_loss: number; sample_moment_ids: string[] }
@@ -808,6 +847,7 @@ export type OutOpening = { name: string; fen: string }
 export type Outcome = "1-0" | "0-1" | "1/2-1/2" | "*"
 export type OverviewStats = { games_analyzed: number; wins: number; losses: number; draws: number; avg_accuracy: number; avg_acpl: number; blunders_per_game: number; mistakes_per_game: number; inaccuracies_per_game: number; total_critical_moments: number; clock_coverage_pct: number }
 export type PawnStructureFacts = { isolated_pawns: string[]; doubled_pawns: string[]; passed_pawns: string[] }
+export type PhaseGrade = { phase: string; accuracy: number | null; grade: string | null; moves_count: number }
 export type PhaseStat = { phase: string; moments_count: number; blunders: number; mistakes: number; inaccuracies: number; missed_wins: number; avg_win_chance_loss: number; total_win_chance_loss: number; share_of_total_loss_pct: number }
 export type PieceVulnerability = { color: string; piece: string; square: string; status: string; attackers: string[]; defenders: string[] }
 export type Player = { name: string | null; elo: number | null }
@@ -834,6 +874,9 @@ export type RepertoireGap = { id: string; gap_kind: string; fen: string; line_sa
 export type RepertoirePruningCandidate = { fen: string; line_san: string; depth_ply: number; reason: string; estimated_reach_pct: number | null; subtree_nodes_saved: number; player_games: number }
 export type RepertoireSheetRequest = { fen: string; player_color: string; line_san: string; opening_eco?: string | null; opening_name?: string | null; common_opponent_replies?: string[]; player_name?: string | null; force_regenerate?: boolean }
 export type RepertoireSheetResult = { sheet_key: string; fen: string; player_color: string; opening_eco: string | null; opening_name: string | null; line_san: string; sheet_md: string; provider_used: string; model_used: string; from_cache: boolean; used_fallback: boolean; repaired: boolean; grounding_warnings: string[]; facts: PositionFacts }
+export type ReviewRetryMoveRequest = { fen_before: string; played_uci: string; best_uci: string; acceptable_ucis?: string[]; candidate_uci: string; language?: string | null; tone?: string | null; reveal_solution?: boolean }
+export type ReviewRetryMoveResult = { outcome: string; move_san: string | null; feedback_tokens: BubbleToken[]; arrows: ConceptArrow[] }
+export type ReviewShowAction = { label: string; kind: string; start_fen: string; pv_uci: string[]; pv_san: string[] }
 export type SafetyNetConfig = { enabled: boolean; watched_biases?: string[]; alert_on_severe_blunder?: boolean }
 export type SafetyNetVerdict = { triggered: boolean; matched_biases: string[]; severity: string | null; warning_title: string | null; warning_message: string | null; focus_squares: string[]; estimated_win_chance_loss: number | null; used_referee: boolean }
 export type Score = { value: ScoreValue; 
@@ -854,6 +897,7 @@ export type SideActivity = { white: ActivityFacts; black: ActivityFacts }
 export type SideKingSafety = { white: KingSafetyFacts; black: KingSafetyFacts }
 export type SideMaterial = { pawns: number; knights: number; bishops: number; rooks: number; queens: number; total: number }
 export type SidePawnStructure = { white: PawnStructureFacts; black: PawnStructureFacts }
+export type SideReviewSummary = { accuracy: number; estimated_rating: number; counts: ClassificationCounts; phase_grades: PhaseGrade[] }
 export type Sides = "BlackWhite" | "WhiteBlack" | "Any"
 export type SimilarPuzzleItem = { id: number; fen: string; moves: string; rating: number; popularity: number; matched_themes: string[] }
 export type SimilarPuzzlesRequest = { puzzle_db_path: string; tags: string[]; target_rating?: number | null; rating_tolerance?: number | null; limit?: number | null }
